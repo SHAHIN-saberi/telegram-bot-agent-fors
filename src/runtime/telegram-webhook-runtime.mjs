@@ -55,6 +55,8 @@ export async function createTelegramWebhookRuntime(env = process.env) {
         await dispatcher.drain({
           limit: INLINE_DRAIN_LIMIT,
           maxMs: INLINE_DRAIN_MAX_MS,
+          // Publish runs in the daily cron / panel drain (Vercel-only mode);
+          // the inline path must stay strictly under the webhook time budget.
           excludeJobTypes: ['publish'],
         });
       },

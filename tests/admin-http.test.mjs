@@ -115,3 +115,143 @@ test('admin bot-token routes enforce session, CSRF and step-up and never return 
   const getDecision = await invoke('GET', '/api/admin/submission-decision', { headers: { cookie } });
   assert.equal(getDecision.status, 405);
 });
+
+test('webhook activation routes gate on session/CSRF/step-up and call Telegram with the server secret', async () => {
+  const secrets = createSessionSecrets();
+  const sessionHash = hashSessionToken(secrets.sessionToken);
+  const csrfHash = hashCsrfToken(secrets.csrfToken);
+  const session = {
+    adminId: '20000000-0000-4000-8000-000000000003',
+    username: 'operator',
+    role: 'superadmin',
+    active: true,
+    authLevel: 'full',
+    stepUpVerifiedAt: new Date().toISOString(),
+    mustRotateCredentials: false,
+    csrfTokenHash: csrfHash,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const audits = [];
+  const repository = {
+    async getAdminSession(receivedHash) {
+      return receivedHash.equals(sessionHash) ? session : null;
+    },
+    async getActiveBotToken() {
+      return '123456:active-bot-token';
+    },
+    async appendAudit(event) {
+      audits.push(event);
+    },
+    async transaction() {
+      throw new Error('webhook routes must not open a transaction');
+    },
+  };
+  const authService = {
+    async requireFullSession() {
+      return { sessionTokenHash: sessionHash, session };
+    },
+    async requireFreshStepUp() {
+      return true;
+    },
+  };
+  const botIntegrationService = {
+    async getStatus() {
+      return { configured: true, status: 'active', username: 'sample_bot' };
+    },
+  };
+  const telegramCalls = [];
+  const telegramFactory = (token) => ({
+    async setWebhook(input) {
+      telegramCalls.push({ method: 'setWebhook', token, input });
+      return true;
+    },
+    async deleteWebhook(input) {
+      telegramCalls.push({ method: 'deleteWebhook', token, input });
+      return true;
+    },
+  });
+  const env = { TELEGRAM_WEBHOOK_SECRET: 'whsec_test_secret_value', TELEGRAM_WEBHOOK_ENABLED: '1' };
+  const handler = createAdminHandler({
+    authService, botIntegrationService, repository, config: CONFIG, telegramFactory, env,
+  });
+
+  async function invoke(method, url, { headers = {}, body } = {}) {
+    const result = {};
+    const req = { method, url, headers, body, resume() {} };
+    const res = {
+      writeHead(status, responseHeaders) { result.status = status; result.headers = responseHeaders; },
+      end(content) { result.body = content; },
+    };
+    await handler(req, res);
+    result.json = JSON.parse(result.body);
+    return result;
+  }
+
+  const cookie = `__Host-panel_session=${secrets.sessionToken}; __Host-panel_csrf=${secrets.csrfToken}`;
+  const authHeaders = {
+    origin: ORIGIN, cookie, 'content-type': 'application/json', 'x-csrf-token': secrets.csrfToken,
+  };
+
+  const status = await invoke('GET', '/api/admin/webhook', { headers: { cookie } });
+  assert.equal(status.status, 200);
+  assert.equal(status.json.webhook.enabled, true);
+  assert.equal(status.json.webhook.secretConfigured, true);
+  assert.equal(status.json.webhook.url, `${ORIGIN}/webhooks/telegram`);
+
+  const rejected = await invoke('POST', '/api/admin/webhook/enable', {
+    headers: { origin: ORIGIN, cookie, 'content-type': 'application/json' },
+  });
+  assert.equal(rejected.status, 403);
+  assert.equal(telegramCalls.length, 0, 'no Telegram call without CSRF');
+
+  const enabled = await invoke('POST', '/api/admin/webhook/enable', {
+    headers: authHeaders, body: {},
+  });
+  assert.equal(enabled.status, 200);
+  assert.equal(enabled.json.webhook.enabled, true);
+  assert.equal(telegramCalls[0].method, 'setWebhook');
+  assert.equal(telegramCalls[0].token, '123456:active-bot-token');
+  assert.equal(telegramCalls[0].input.url, `${ORIGIN}/webhooks/telegram`);
+  assert.equal(telegramCalls[0].input.secretToken, env.TELEGRAM_WEBHOOK_SECRET);
+  assert.deepEqual(telegramCalls[0].input.allowedUpdates, ['message', 'channel_post', 'callback_query']);
+  assert.equal(audits[0].action, 'webhook.enable');
+
+  const disabled = await invoke('POST', '/api/admin/webhook/disable', {
+    headers: authHeaders, body: {},
+  });
+  assert.equal(disabled.status, 200);
+  assert.equal(telegramCalls[1].method, 'deleteWebhook');
+  assert.equal(audits[1].action, 'webhook.disable');
+
+  const wrongMethod = await invoke('GET', '/api/admin/webhook/enable', { headers: { cookie } });
+  assert.equal(wrongMethod.status, 405);
+
+  // Fail closed when the environment secret is missing.
+  const noSecretHandler = createAdminHandler({
+    authService,
+    botIntegrationService,
+    repository,
+    config: CONFIG,
+    telegramFactory,
+    env: {},
+  });
+  const missingSecret = await (async () => {
+    const result = {};
+    const req = {
+      method: 'POST',
+      url: '/api/admin/webhook/enable',
+      headers: authHeaders,
+      body: {},
+      resume() {},
+    };
+    const res = {
+      writeHead(status, responseHeaders) { result.status = status; result.headers = responseHeaders; },
+      end(content) { result.body = content; },
+    };
+    await noSecretHandler(req, res);
+    result.json = JSON.parse(result.body);
+    return result;
+  })();
+  assert.equal(missingSecret.status, 503);
+  assert.deepEqual(missingSecret.json, { error: 'WEBHOOK_SECRET_MISSING' });
+});

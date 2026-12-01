@@ -1,16 +1,18 @@
 /**
- * Vercel Cron: best-effort outbox drain (Bot API jobs only).
+ * Vercel Cron: full outbox drain (menus/cards/intake + publish/delete).
  *
- * Publish/delete stay excluded here on purpose — they need the MTProto Owner
- * session and a persistent connection, which belongs to worker.mjs. The cron
- * keeps menus/cards/intake moving when the long-lived worker is restarting.
- * Concurrency is safe: claimOutboxJob uses FOR UPDATE SKIP LOCKED.
+ * Vercel-only mode: there is no long-lived worker, so the daily cron owns
+ * publish too. The MTProto publisher is attached only when Owner credentials
+ * and a connected session exist; otherwise publish jobs defer with
+ * PUBLISH_BLOCKED_OWNER_SESSION instead of failing. Concurrency is safe:
+ * claimOutboxJob uses FOR UPDATE SKIP LOCKED.
  */
 import { randomUUID } from 'node:crypto';
 import process from 'node:process';
 
 import { createOutboxDispatcher } from '../../src/services/outbox-dispatcher.mjs';
 import { TelegramBotApi } from '../../src/integrations/telegram-bot-api.mjs';
+import { createPublisherFromEnv } from '../../src/integrations/mtproto-publisher.mjs';
 import {
   createPostgresPoolFromEnvironment,
   PostgresRepository,
@@ -70,14 +72,13 @@ export default async function cronDrainHandler(req, res) {
     const dispatcher = createOutboxDispatcher({
       repository,
       telegramFactory,
-      mtproto: null,
+      mtproto: createPublisherFromEnv({ repository, env: process.env }),
       config: {},
     });
     const summary = await dispatcher.drain({
       limit: 25,
       maxMs: 45_000,
       leaseMs: 30_000,
-      excludeJobTypes: ['publish', 'delete'],
     });
     send(res, 200, { ok: true, requestId, ...summary });
   } catch (error) {

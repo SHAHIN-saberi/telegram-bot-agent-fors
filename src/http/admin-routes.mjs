@@ -2,6 +2,9 @@ import { ApplicationError } from '../domain/errors.mjs';
 import { configureDestination } from '../services/destination-service.mjs';
 import { decideSubmissionForPanel } from '../services/submission-decision-service.mjs';
 import { createOwnerSessionService } from '../services/owner-session-service.mjs';
+import { createOutboxDispatcher } from '../services/outbox-dispatcher.mjs';
+import { createPublisherFromEnv } from '../integrations/mtproto-publisher.mjs';
+import { createOwnerLoginStateCodec, OWNER_LOGIN_COOKIE } from '../security/owner-login-state.mjs';
 import { TelegramBotApi } from '../integrations/telegram-bot-api.mjs';
 import {
   ensureOriginHeader,
@@ -26,6 +29,7 @@ const GET_ROUTES = new Set([
   '/submissions',
   '/telegram-admins',
   '/owner-session',
+  '/webhook',
 ]);
 const POST_ROUTES = new Set([
   '/bot-token',
@@ -38,9 +42,41 @@ const POST_ROUTES = new Set([
   '/owner-session/password',
   '/owner-session/cancel',
   '/owner-session/disconnect',
+  '/webhook/enable',
+  '/webhook/disable',
+  '/drain',
 ]);
 const DELETE_ROUTE_PATTERN = /^\/telegram-admins\/([1-9]\d{0,18})$/;
 const SUBMISSION_ROUTE_PATTERN = /^\/submissions\/([1-9]\d{0,18})$/;
+
+function readCookieValue(req, name) {
+  const header = req.headers?.cookie;
+  if (typeof header !== 'string') return null;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function ownerLoginCookieHeader(config, value, maxAgeSeconds) {
+  const attrs = [
+    `${OWNER_LOGIN_COOKIE}=${value}`,
+    'Path=/api/admin/owner-session',
+    'HttpOnly',
+    'SameSite=Strict',
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (config.secureCookies) attrs.push('Secure');
+  return attrs.join('; ');
+}
 
 function parseLimit(value, fallback = 50) {
   const parsed = Number.parseInt(value ?? '', 10);
@@ -48,7 +84,15 @@ function parseLimit(value, fallback = 50) {
   return Math.min(Math.max(parsed, 1), 100);
 }
 
-export function createAdminHandler({ authService, botIntegrationService, repository, config } = {}) {
+export function createAdminHandler({
+  authService,
+  botIntegrationService,
+  repository,
+  config,
+  telegramFactory = (token) => new TelegramBotApi({ token }),
+  ownerSessionService = null,
+  env = process.env,
+} = {}) {
   if (!authService || typeof authService.requireFullSession !== 'function'
       || typeof botIntegrationService?.getStatus !== 'function'
       || !repository || typeof repository.getAdminSession !== 'function'
@@ -56,8 +100,18 @@ export function createAdminHandler({ authService, botIntegrationService, reposit
     throw new TypeError('Auth service, admin service, repository, and validated config are required');
   }
 
+  // Sealed-cookie codec for the owner login steps; absent when the encryption
+  // secret is missing — owner login then fails closed with OWNER_LOGIN_UNAVAILABLE.
+  let loginStateCodec = null;
+  if (typeof config.rateLimitSecret === 'string' && config.rateLimitSecret.length >= 16) {
+    loginStateCodec = createOwnerLoginStateCodec({ secret: config.rateLimitSecret });
+  }
+
+  let ownerServiceInstance = null;
   function ownerService() {
-    return createOwnerSessionService({ config, repository });
+    ownerServiceInstance ??= ownerSessionService
+      ?? createOwnerSessionService({ repository, env });
+    return ownerServiceInstance;
   }
 
   return async function adminHandler(req, res) {
@@ -140,6 +194,16 @@ export function createAdminHandler({ authService, botIntegrationService, reposit
           send(res, 200, { ok: true, ownerSession: status });
           return;
         }
+        if (route === '/webhook') {
+          const flag = String(env.TELEGRAM_WEBHOOK_ENABLED ?? '').toLowerCase();
+          const secret = env.TELEGRAM_WEBHOOK_SECRET;
+          send(res, 200, { ok: true, webhook: {
+            enabled: flag === '1' || flag === 'true',
+            url: `${config.origin}/webhooks/telegram`,
+            secretConfigured: typeof secret === 'string' && secret.length >= 6,
+          } });
+          return;
+        }
         send(res, 404, { error: 'NOT_FOUND' });
         return;
       }
@@ -200,7 +264,7 @@ export function createAdminHandler({ authService, botIntegrationService, reposit
           purpose: body.purpose,
           chatId: body.chatId,
           expectedBotUserId: integration.botUserId,
-          telegram: new TelegramBotApi({ token }),
+          telegram: telegramFactory(token),
           repository,
         });
         send(res, 200, { ok: true, destination });
@@ -208,32 +272,123 @@ export function createAdminHandler({ authService, botIntegrationService, reposit
       }
 
       const service = ownerService();
+      const clearLoginCookie = ownerLoginCookieHeader(config, '', 0);
       if (route === '/owner-session/start') {
+        if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
         const body = await readJsonBody(req);
         const result = await service.startLogin({ phone: body.phone });
-        send(res, 200, { ok: true, login: result });
+        send(res, 200, { ok: true, login: { status: result.status, delivery: null } }, {
+          'set-cookie': ownerLoginCookieHeader(
+            config, loginStateCodec.encode(result.state), Math.floor(loginStateCodec.ttlMs / 1000),
+          ),
+        });
         return;
       }
       if (route === '/owner-session/code') {
+        if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
+        const state = loginStateCodec.decode(readCookieValue(req, OWNER_LOGIN_COOKIE));
+        if (!state) throw new ApplicationError('OWNER_LOGIN_EXPIRED', 409);
         const body = await readJsonBody(req);
-        const result = await service.submitCode({ code: body.code });
-        send(res, 200, { ok: true, login: result });
+        const result = await service.submitCode({ ...state, code: body.code });
+        if (result.status === 'password_needed') {
+          send(res, 200, { ok: true, login: { status: 'password_needed' } }, {
+            'set-cookie': ownerLoginCookieHeader(
+              config, loginStateCodec.encode(result.state), Math.floor(loginStateCodec.ttlMs / 1000),
+            ),
+          });
+          return;
+        }
+        send(res, 200, {
+          ok: true,
+          login: { status: 'connected', ownerUserId: result.ownerUserId ?? null },
+        }, { 'set-cookie': clearLoginCookie });
         return;
       }
       if (route === '/owner-session/password') {
+        if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
+        const state = loginStateCodec.decode(readCookieValue(req, OWNER_LOGIN_COOKIE));
+        if (!state) throw new ApplicationError('OWNER_LOGIN_EXPIRED', 409);
         const body = await readJsonBody(req);
-        const result = await service.submitPassword({ password: body.password });
-        send(res, 200, { ok: true, login: result });
+        const result = await service.submitPassword({
+          sessionString: state.sessionString, password: body.password,
+        });
+        send(res, 200, {
+          ok: true,
+          login: { status: 'connected', ownerUserId: result.ownerUserId ?? null },
+        }, { 'set-cookie': clearLoginCookie });
         return;
       }
       if (route === '/owner-session/cancel') {
-        const result = await service.cancelLogin();
-        send(res, 200, { ok: true, login: result });
+        send(res, 200, { ok: true, login: { status: 'idle' } }, { 'set-cookie': clearLoginCookie });
         return;
       }
       if (route === '/owner-session/disconnect') {
         const result = await service.revokeAndDisconnect();
-        send(res, 200, { ok: true, ...result });
+        send(res, 200, { ok: true, ...result }, { 'set-cookie': clearLoginCookie });
+        return;
+      }
+
+      if (route === '/webhook/enable') {
+        const secret = env.TELEGRAM_WEBHOOK_SECRET;
+        if (typeof secret !== 'string' || secret.length < 6) {
+          throw new ApplicationError('WEBHOOK_SECRET_MISSING', 503);
+        }
+        const token = await repository.getActiveBotToken();
+        if (!token) throw new ApplicationError('BOT_NOT_CONFIGURED', 400);
+        const url = `${config.origin}/webhooks/telegram`;
+        try {
+          await telegramFactory(token).setWebhook({
+            url,
+            secretToken: secret,
+            allowedUpdates: ['message', 'channel_post', 'callback_query'],
+            dropPendingUpdates: true,
+          });
+        } catch (error) {
+          if (error instanceof ApplicationError) throw error;
+          throw new ApplicationError('WEBHOOK_REGISTRATION_FAILED', 502);
+        }
+        await repository.appendAudit({
+          actorAdminId: full.session.adminId,
+          action: 'webhook.enable',
+          resourceType: 'telegram_webhook',
+          metadata: { url },
+        });
+        send(res, 200, { ok: true, webhook: { enabled: true, url } });
+        return;
+      }
+      if (route === '/webhook/disable') {
+        const token = await repository.getActiveBotToken();
+        if (!token) throw new ApplicationError('BOT_NOT_CONFIGURED', 400);
+        try {
+          await telegramFactory(token).deleteWebhook({ dropPendingUpdates: false });
+        } catch (error) {
+          if (error instanceof ApplicationError) throw error;
+          throw new ApplicationError('WEBHOOK_REGISTRATION_FAILED', 502);
+        }
+        await repository.appendAudit({
+          actorAdminId: full.session.adminId,
+          action: 'webhook.disable',
+          resourceType: 'telegram_webhook',
+          metadata: {},
+        });
+        send(res, 200, { ok: true, webhook: { enabled: false } });
+        return;
+      }
+      if (route === '/drain') {
+        const dispatcher = createOutboxDispatcher({
+          repository,
+          telegramFactory,
+          mtproto: createPublisherFromEnv({ repository, env }),
+          config: {},
+        });
+        const summary = await dispatcher.drain({ limit: 20, maxMs: 8_000 });
+        await repository.appendAudit({
+          actorAdminId: full.session.adminId,
+          action: 'outbox.drain',
+          resourceType: 'outbox',
+          metadata: { processed: Number(summary.processed ?? 0) },
+        });
+        send(res, 200, { ok: true, ...summary });
         return;
       }
 

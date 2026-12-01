@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ApplicationError } from '../domain/errors.mjs';
 import { buildPublishCommand, PUBLISH_UNCERTAIN } from '../domain/publish-policy.mjs';
+import { createGramJsClient } from './mtproto-session.mjs';
 
 function publishError(code, status = 502) {
   return new ApplicationError(code, status);
@@ -259,5 +260,21 @@ export function createMtprotoPublisher({
     get connectedOwnerUserId() {
       return connectedOwnerUserId;
     },
+  });
+}
+
+// Vercel-only helper: a publisher bound to env credentials, or null when the
+// Owner MTProto credentials are absent (publish jobs then defer safely).
+export function createPublisherFromEnv({ repository, env = process.env, clientFactory } = {}) {
+  const apiId = Number.parseInt(env.TELEGRAM_API_ID, 10);
+  const apiHash = String(env.TELEGRAM_API_HASH ?? '');
+  if (!Number.isSafeInteger(apiId) || apiId < 1 || !/^[0-9a-f]{32}$/i.test(apiHash)) return null;
+  if (!repository || typeof repository.transaction !== 'function') return null;
+  return createMtprotoPublisher({
+    apiId,
+    apiHash,
+    sessionLoader: () => repository.transaction((tx) => tx.getOwnerVaultSecret()),
+    clientFactory: clientFactory
+      ?? (({ sessionString }) => createGramJsClient({ apiId, apiHash, sessionString })),
   });
 }

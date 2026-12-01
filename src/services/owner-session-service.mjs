@@ -1,136 +1,143 @@
 import { ApplicationError } from '../domain/errors.mjs';
-import { normalizeOwnerPhone } from '../integrations/mtproto-session.mjs';
+import {
+  assertApiCredentials,
+  normalizeOwnerPhone,
+  revokeOwnerSession,
+  startOwnerLogin,
+  submitOwnerCode,
+  submitOwnerPassword,
+} from '../integrations/mtproto-session.mjs';
 
-const CONTROL_TIMEOUT_MS = 20_000;
-
-function configError(code, status = 503) {
-  return new ApplicationError(code, status);
-}
-
-/** The session ciphertext lives only in Vault — never in a panel response. */
-function sanitizeLoginResult(result) {
-  const allowed = ['status', 'delivery', 'ownerUserId'];
-  const sanitized = {};
-  for (const key of allowed) {
-    if (result?.[key] !== undefined) sanitized[key] = result[key];
+// In-process, serverless-safe Owner MTProto login service. Login progress
+// (phoneCodeHash + the unauthorized auth session) lives in an encrypted
+// HTTP cookie owned by the route layer; the authorized session string is
+// written straight into the Vault and never returned to any caller.
+export function createOwnerSessionService({
+  repository,
+  env = process.env,
+  clientFactory,
+  now = () => new Date(),
+} = {}) {
+  if (!repository || typeof repository.transaction !== 'function') {
+    throw new TypeError('repository is required');
   }
-  return Object.freeze(sanitized);
-}
 
-function requireControl(config) {
-  const url = config.ownerControlUrl;
-  if (!url) throw configError('OWNER_SESSION_CONTROL_DISABLED', 503);
-  let parsed;
+  let credentials = null;
   try {
-    parsed = new URL(url);
+    credentials = assertApiCredentials({
+      apiId: Number.parseInt(env.TELEGRAM_API_ID, 10),
+      apiHash: String(env.TELEGRAM_API_HASH ?? ''),
+    });
   } catch {
-    throw configError('OWNER_SESSION_CONTROL_DISABLED', 503);
+    credentials = null;
   }
-  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
-    throw configError('OWNER_SESSION_CONTROL_DISABLED', 503);
+  const loginConfigured = credentials !== null;
+
+  function factory() {
+    if (!credentials) throw new ApplicationError('MTProto_NOT_CONFIGURED', 503);
+    return clientFactory;
   }
-  if (!config.ownerControlSecret) throw configError('OWNER_SESSION_CONTROL_DISABLED', 503);
-  return parsed;
-}
 
-/**
- * Panel-side relay to the worker that owns the MTProto login client.
- * One-shot inputs (phone/code/password) are forwarded and forgotten; only the
- * resulting session ciphertext is persisted — through the worker, which writes
- * the Vault secret directly. The panel never sees the session string.
- */
-export function createOwnerSessionService({ config, repository, fetchImpl = fetch } = {}) {
-  if (!config || !repository) throw new TypeError('config and repository are required');
-  if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
-
-  async function control(path, body, { method = 'POST' } = {}) {
-    const endpoint = requireControl(config);
-    const url = new URL(path, endpoint);
-    let response;
-    try {
-      response = await fetchImpl(url, {
-        method,
-        headers: {
-          'content-type': 'application/json',
-          'x-worker-control-secret': config.ownerControlSecret,
-        },
-        body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
-        signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
-      });
-    } catch (error) {
-      throw configError('OWNER_SESSION_CONTROL_UNAVAILABLE', 503, { cause: error });
-    }
-    if (!response || typeof response.json !== 'function') {
-      throw configError('OWNER_SESSION_CONTROL_UNAVAILABLE', 503);
-    }
-    let payload;
-    try {
-      payload = await response.json();
-    } catch {
-      throw configError('OWNER_SESSION_CONTROL_UNAVAILABLE', 503);
-    }
-    if (!response.ok || payload?.ok === false) {
-      const code = typeof payload?.error === 'string' ? payload.error : 'OWNER_LOGIN_FAILED';
-      const status = Number.isInteger(payload?.status) ? payload.status : 502;
-      throw new ApplicationError(code.slice(0, 80), status);
-    }
-    return payload.result ?? {};
+  function toStatus(session) {
+    return Object.freeze({
+      status: session?.connected === true ? 'connected' : 'disconnected',
+      connected: session?.connected === true,
+      ownerUserId: session?.connected === true ? String(session.ownerUserId) : null,
+      connectedAt: session?.connected === true && session.connectedAt
+        ? new Date(session.connectedAt).toISOString() : null,
+      loginConfigured,
+    });
   }
 
   return Object.freeze({
     async status() {
       const session = await repository.transaction((tx) => tx.getOwnerSession());
-      let worker = { status: 'unknown' };
-      try {
-        worker = await control('/owner-login/status', null, { method: 'GET' });
-      } catch (error) {
-        if (error instanceof ApplicationError
-            && ['OWNER_SESSION_CONTROL_DISABLED', 'OWNER_SESSION_CONTROL_UNAVAILABLE'].includes(error.code)) {
-          worker = { status: 'unreachable' };
-        } else {
-          throw error;
-        }
+      return toStatus(session);
+    },
+
+    // Step 1: request the login code. Returns the state the route must keep
+    // in its encrypted cookie until the next step.
+    async startLogin({ phone } = {}) {
+      const state = await startOwnerLogin({
+        apiId: credentials?.apiId,
+        apiHash: credentials?.apiHash,
+        phone: normalizeOwnerPhone(phone),
+        clientFactory: factory(),
+      });
+      return Object.freeze({ status: 'code_sent', state });
+    },
+
+    // Step 2: submit the code. 'connected' persists to Vault immediately;
+    // 'password_needed' returns a refreshed state for the cookie.
+    async submitCode({ phone, phoneCodeHash, sessionString, code } = {}) {
+      const outcome = await submitOwnerCode({
+        apiId: credentials?.apiId,
+        apiHash: credentials?.apiHash,
+        phone,
+        phoneCodeHash,
+        sessionString,
+        code,
+        clientFactory: factory(),
+      });
+      if (outcome.status === 'connected') {
+        await persistConnected({ ownerUserId: outcome.ownerUserId, sessionString: outcome.sessionString });
+        return Object.freeze({ status: 'connected', ownerUserId: outcome.ownerUserId });
       }
       return Object.freeze({
-        status: session.status,
-        connected: session.status === 'connected',
-        ownerUserId: session.ownerUserId,
-        connectedAt: session.connectedAt,
-        updatedAt: session.updatedAt,
-        workerLogin: worker.status,
+        status: 'password_needed',
+        state: Object.freeze({ phone, phoneCodeHash, sessionString: outcome.sessionString }),
       });
     },
 
-    async startLogin({ phone }) {
-      const normalizedPhone = normalizeOwnerPhone(phone);
-      return sanitizeLoginResult(await control('/owner-login/start', { phone: normalizedPhone }));
-    },
-
-    async submitCode({ code }) {
-      return sanitizeLoginResult(await control('/owner-login/code', { code }));
-    },
-
-    async submitPassword({ password }) {
-      return sanitizeLoginResult(await control('/owner-login/password', { password }));
-    },
-
-    async cancelLogin() {
-      return control('/owner-login/cancel', {});
+    // Step 3: submit the 2FA password. Persists to Vault and returns only status.
+    async submitPassword({ sessionString, password } = {}) {
+      const outcome = await submitOwnerPassword({
+        apiId: credentials?.apiId,
+        apiHash: credentials?.apiHash,
+        sessionString,
+        password,
+        clientFactory: factory(),
+      });
+      await persistConnected({ ownerUserId: outcome.ownerUserId, sessionString: outcome.sessionString });
+      return Object.freeze({ status: 'connected', ownerUserId: outcome.ownerUserId });
     },
 
     async revokeAndDisconnect() {
+      const session = await repository.transaction((tx) => tx.getOwnerSession());
+      if (!session || session.connected !== true) {
+        await repository.transaction((tx) =>
+          tx.disconnectOwnerSession({ status: 'disconnected', disconnectedAt: now() }));
+        return toStatus(null);
+      }
       let revoked = false;
       try {
-        revoked = Boolean((await control('/owner-logout', {})).revoked);
-      } catch (error) {
-        // Local disconnect must still happen when Telegram is unreachable.
-        if (!(error instanceof ApplicationError)) throw error;
+        const sessionString = await repository.transaction((tx) => tx.getOwnerVaultSecret());
+        if (sessionString && credentials) {
+          revoked = await revokeOwnerSession({
+            apiId: credentials.apiId,
+            apiHash: credentials.apiHash,
+            sessionString,
+            clientFactory: clientFactory ?? undefined,
+          });
+        }
+      } catch {
+        // Local disconnect must still succeed when Telegram is unreachable.
       }
-      await repository.transaction((tx) => tx.disconnectOwnerSession({
-        actorTelegramUserId: null,
-        now: new Date().toISOString(),
-      }));
-      return Object.freeze({ revoked });
+      await repository.transaction((tx) =>
+        tx.disconnectOwnerSession({ status: 'disconnected', disconnectedAt: now() }));
+      return Object.freeze({ status: 'disconnected', revoked });
     },
   });
+
+  async function persistConnected({ ownerUserId, sessionString }) {
+    const connectedAt = now();
+    // One transaction: an orphaned Vault secret must not outlive a failed link.
+    await repository.transaction(async (tx) => {
+      const vaultSecretId = await tx.createOwnerVaultSecret({
+        secret: sessionString,
+        description: 'Owner MTProto session',
+      });
+      await tx.connectOwnerSession({ ownerUserId, vaultSecretId, connectedAt });
+    });
+  }
 }

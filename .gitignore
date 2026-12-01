@@ -8,3 +8,6 @@ coverage/
 
 .cache/
 google_drive/
+
+# Agent-generated Vercel secrets (never committed, never printed in chat)
+local-secrets.env.txt

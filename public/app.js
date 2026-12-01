@@ -53,8 +53,7 @@ const errorText = new Map([
   ['DESTINATION_STORAGE_UNAVAILABLE', 'ذخیرهٔ مقصد در دسترس نیست؛ کمی بعد تلاش کنید.'],
   ['TELEGRAM_CLIENT_UNAVAILABLE', 'کلاینت تلگرام در دسترس نیست؛ اتصال بات را بررسی کنید.'],
   ['INVALID_DESTINATION_SELECTION', 'این چت برای این نقش و محیط مجاز نیست.'],
-  ['OWNER_SESSION_CONTROL_DISABLED', 'کنترل‌رور نشست Owner پیکربندی نشده است (WORKER_CONTROL).'],
-  ['OWNER_SESSION_CONTROL_UNAVAILABLE', 'ارتباط با worker برقرار نشد؛ کمی بعد تلاش کنید.'],
+  ['OWNER_LOGIN_UNAVAILABLE', 'ورود Owner در دسترس نیست؛ رمز رمزنگاری پنل تنظیم نشده است.'],
   ['OWNER_LOGIN_NOT_ACTIVE', 'ورود Owner فعال نیست؛ ابتدا کد را درخواست کنید.'],
   ['OWNER_LOGIN_EXPIRED', 'زمان ورود Owner تمام شد؛ دوباره شروع کنید.'],
   ['OWNER_LOGIN_STATE_INVALID', 'مرحلهٔ ورود Owner نامعتبر است؛ فرم را دوباره باز کنید.'],
@@ -64,6 +63,8 @@ const errorText = new Map([
   ['OWNER_PASSWORD_NEEDED', 'این حساب رمز دو مرحله‌ای دارد؛ آن را وارد کنید.'],
   ['OWNER_LOGIN_FAILED', 'ورود Owner ناموفق بود؛ تلگرام پاسخ معتبری نداد.'],
   ['MTProto_NOT_CONFIGURED', 'MTProto پیکربندی نشده است (TELEGRAM_API_ID/HASH).'],
+  ['WEBHOOK_SECRET_MISSING', 'رمز Webhook در محیط سرور تنظیم نشده است؛ فعال‌سازی ممکن نیست.'],
+  ['WEBHOOK_REGISTRATION_FAILED', 'تلگرام Webhook را ثبت نکرد؛ کمی بعد دوباره تلاش کنید.'],
   ['SEND_AS_CHANNEL_REQUIRED', 'ارسال به‌عنوان کانال تأیید نشد؛ مقصد را بررسی کنید.'],
   ['PUBLISH_BLOCKED_DESTINATION', 'مقصد انتشار فعال نیست؛ وضعیت صف را بررسی کنید.'],
   ['PUBLISH_BLOCKED_OWNER_SESSION', 'نشست مالک برای انتشار وصل نیست.'],
@@ -487,6 +488,72 @@ async function performStepUp() {
   if (!stepUpIsFresh()) throw Object.assign(new Error('STEP_UP_REQUIRED'), { code: 'STEP_UP_REQUIRED' });
 }
 
+async function refreshWebhookStatus() {
+  if (currentSession.stage !== 'authenticated') return;
+  try {
+    const result = await api('/api/admin/webhook');
+    const hook = result.webhook ?? {};
+    const label = document.getElementById('webhook-status');
+    if (hook.enabled) {
+      label.textContent = 'فعال';
+      document.getElementById('enable-webhook').hidden = true;
+      document.getElementById('disable-webhook').hidden = false;
+    } else {
+      label.textContent = hook.secretConfigured === false ? 'غیرفعال (رمز محیطی موجود نیست)' : 'غیرفعال';
+      document.getElementById('enable-webhook').hidden = false;
+      document.getElementById('disable-webhook').hidden = true;
+    }
+  } catch {
+    document.getElementById('webhook-status').textContent = '—';
+  }
+}
+
+document.getElementById('enable-webhook').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  setBusy(button, true, 'در حال فعال‌سازی…');
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/webhook/enable', { method: 'POST', body: {} });
+    showToast('Webhook فعال شد؛ پیام‌های جدید از این لحظه دریافت می‌شوند.');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'فعال‌سازی Webhook');
+    await refreshWebhookStatus().catch(() => {});
+  }
+});
+
+document.getElementById('disable-webhook').addEventListener('click', async (event) => {
+  if (!window.confirm('Webhook غیرفعال شود؟ دریافت پیام جدید از بات متوقف می‌شود.')) return;
+  const button = event.currentTarget;
+  setBusy(button, true, 'در حال غیرفعال‌سازی…');
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/webhook/disable', { method: 'POST', body: {} });
+    showToast('Webhook غیرفعال شد.');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'غیرفعال‌سازی Webhook');
+    await refreshWebhookStatus().catch(() => {});
+  }
+});
+
+document.getElementById('drain-queue').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  setBusy(button, true, 'در حال تخلیه…');
+  try {
+    const result = await api('/api/admin/drain', { method: 'POST', body: {} });
+    const processed = Number(result.processed ?? 0);
+    showToast(processed > 0 ? `صف تخلیه شد: ${processed} مورد.` : 'صف خالی بود؛ چیزی برای تخلیه نبود.');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'تخلیهٔ صف');
+    await refreshSubmissions().catch(() => {});
+  }
+});
+
 async function refreshBotStatus() {
   if (botStatusLoading || currentSession.stage !== 'authenticated') return;
   botStatusLoading = true;
@@ -499,6 +566,7 @@ async function refreshBotStatus() {
       ? `@${result.username}`
       : 'تنظیم نشده';
     document.getElementById('disconnect-token').hidden = !result.configured;
+    await refreshWebhookStatus().catch(() => {});
   } catch (error) {
     const status = document.getElementById('bot-status');
     status.className = 'status-pill status-error';
@@ -729,8 +797,10 @@ async function refreshTelegramAdmins() {
 function setOwnerLoginPhase(phase) {
   document.getElementById('owner-code-form').hidden = phase !== 'code_sent';
   document.getElementById('owner-password-form').hidden = phase !== 'password_needed';
-  document.getElementById('owner-login-form').hidden = phase === 'code_sent' || phase === 'password_needed';
-  document.getElementById('owner-cancel-login').hidden = phase === 'idle' || phase === 'expired' || phase === 'unreachable';
+  document.getElementById('owner-login-form').hidden = phase === 'code_sent'
+    || phase === 'password_needed' || phase === 'unconfigured';
+  document.getElementById('owner-cancel-login').hidden = phase === 'idle' || phase === 'expired'
+    || phase === 'unreachable' || phase === 'unconfigured';
   if (phase === 'code_sent') document.getElementById('owner-code').focus();
   if (phase === 'password_needed') document.getElementById('owner-password').focus();
 }
@@ -748,18 +818,16 @@ async function refreshOwnerSession() {
       ? new Date(session.connectedAt).toLocaleString('fa-IR') : '—';
     document.getElementById('owner-disconnect').hidden = !connected;
     const hint = document.getElementById('owner-control-hint');
-    const workerLogin = session.workerLogin ?? 'unknown';
-    const hints = {
-      unreachable: 'worker در دسترس نیست؛ ورود Owner تا برقراری ارتباط غیرفعال است.',
-      unconfigured: 'MTProto پیکربندی نشده است (TELEGRAM_API_ID/HASH در محیط worker).',
-      idle: 'برای شروع، شمارهٔ مالک را وارد و کد را دریافت کنید.',
-      code_sent: 'کد ورود ارسال شد؛ منتظر ورود کد باشید.',
-      password_needed: 'رمز دو مرحله‌ای حساب را وارد کنید.',
-      expired: 'زمان ورود تمام شد؛ دوباره شروع کنید.',
-      unknown: '',
-    };
-    hint.textContent = hints[workerLogin] ?? '';
-    setOwnerLoginPhase(connected ? 'idle' : workerLogin);
+    if (connected) {
+      hint.textContent = '';
+      setOwnerLoginPhase('idle');
+    } else if (session.loginConfigured === false) {
+      hint.textContent = 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID و TELEGRAM_API_HASH را در Vercel تنظیم کنید.';
+      setOwnerLoginPhase('unconfigured');
+    } else {
+      hint.textContent = 'برای شروع، شمارهٔ مالک را وارد و کد را دریافت کنید.';
+      setOwnerLoginPhase('idle');
+    }
   } catch (error) {
     pill.className = 'status-pill status-error';
     pill.querySelector('span:last-child').textContent = 'قابل‌خواندن نیست';
@@ -824,7 +892,7 @@ document.getElementById('owner-login-form').addEventListener('submit', async (ev
       method: 'POST',
       body: { phone: document.getElementById('owner-phone').value.trim() },
     });
-    showToast(`کد ورود ارسال شد (${result.login?.delivery === 'SentCodeTypeApp' ? 'از طریق برنامهٔ تلگرام' : 'پیامک'}).`);
+    showToast('کد ورود ارسال شد.');
     setOwnerLoginPhase(result.login?.status ?? 'code_sent');
   } catch (error) {
     showToast(describeError(error), true);
@@ -842,6 +910,10 @@ document.getElementById('owner-code-form').addEventListener('submit', async (eve
   try {
     const result = await api('/api/admin/owner-session/code', { method: 'POST', body: { code } });
     input.value = '';
+    if (result.login?.status === 'password_needed') {
+      setOwnerLoginPhase('password_needed');
+      return;
+    }
     if (result.login?.status === 'connected') {
       showToast(`نشست Owner وصل شد (شناسه ${result.login.ownerUserId}).`);
       document.getElementById('owner-phone').value = '';

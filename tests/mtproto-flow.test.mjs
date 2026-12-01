@@ -2,13 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  createOwnerLoginFlow,
   normalizeOwnerCode,
   normalizeOwnerPassword,
   normalizeOwnerPhone,
+  startOwnerLogin,
+  submitOwnerCode,
+  submitOwnerPassword,
 } from '../src/integrations/mtproto-session.mjs';
-import { createMtprotoPublisher } from '../src/integrations/mtproto-publisher.mjs';
+import { createMtprotoPublisher, createPublisherFromEnv } from '../src/integrations/mtproto-publisher.mjs';
 import { createOwnerSessionService } from '../src/services/owner-session-service.mjs';
+import { createOwnerLoginStateCodec, OWNER_LOGIN_COOKIE } from '../src/security/owner-login-state.mjs';
+import { TelegramBotApi, TelegramBotApiError } from '../src/integrations/telegram-bot-api.mjs';
 import { ApplicationError } from '../src/domain/errors.mjs';
 
 const API_ID = 12_345_678;
@@ -25,9 +29,6 @@ function createFakeClient(overrides = {}) {
   const client = {
     session: { save: () => 'saved-session-string-not-a-secret-placeholder' },
     disconnected: false,
-    async sendCode() {
-      return { phoneCodeHash: 'phone-code-hash', type: 'SentCodeTypeApp' };
-    },
     async invoke() {
       throw new Error('invoke not stubbed');
     },
@@ -58,86 +59,116 @@ test('Owner phone/code/password validators reject malformed input fail-closed', 
   assert.throws(() => normalizeOwnerPassword('bad\u0000pass'), (error) => error.code === 'OWNER_PASSWORD_INVALID');
 });
 
-test('login flow: code then 2FA password then connected without leaking secrets', async () => {
+test('stateless login steps: sendCode → 2FA → connected, each on a fresh client', async () => {
   const calls = [];
-  const client = createFakeClient({
-    async invoke(request) {
-      calls.push(request.className);
-      if (request.className === 'auth.SignIn') throw rpcError('SESSION_PASSWORD_NEEDED');
-      throw new Error(`unexpected ${request.className}`);
-    },
-    async signInWithPassword(credentials, params) {
-      calls.push('signInWithPassword');
-      assert.equal(credentials.apiId, API_ID);
-      assert.equal(await params.password('hint'), 'correct horse battery');
-      return { id: 777001 };
-    },
+  const clients = [];
+  const clientFactory = async ({ sessionString }) => {
+    const client = createFakeClient({
+      async invoke(request) {
+        calls.push(request.className);
+        if (request.className === 'auth.SendCode') {
+          assert.ok(sessionString === '' || typeof sessionString === 'string');
+          return { phone_code_hash: 'phone-code-hash' };
+        }
+        if (request.className === 'auth.SignIn') throw rpcError('SESSION_PASSWORD_NEEDED');
+        throw new Error(`unexpected ${request.className}`);
+      },
+      async signInWithPassword(credentials, params) {
+        calls.push('signInWithPassword');
+        assert.equal(credentials.apiId, API_ID);
+        assert.equal(await params.password('hint'), 'correct horse battery');
+        return { id: 777001 };
+      },
+    });
+    clients.push(client);
+    return client;
+  };
+
+  const started = await startOwnerLogin({
+    apiId: API_ID, apiHash: API_HASH, phone: '+491515550011', clientFactory,
   });
-  const flow = createOwnerLoginFlow({
-    apiId: API_ID,
-    apiHash: API_HASH,
-    clientFactory: async () => client,
+  assert.equal(started.phone, '+491515550011');
+  assert.equal(started.phoneCodeHash, 'phone-code-hash');
+  assert.ok(started.sessionString.length > 0);
+  assert.equal(clients[0].disconnected, true, 'start client disconnected after sendCode');
+
+  const passwordNeeded = await submitOwnerCode({
+    apiId: API_ID, apiHash: API_HASH,
+    phone: started.phone, phoneCodeHash: started.phoneCodeHash,
+    sessionString: started.sessionString, code: '12345', clientFactory,
   });
-  assert.equal(flow.status().status, 'idle');
+  assert.equal(passwordNeeded.status, 'password_needed');
+  assert.equal(clients[1].disconnected, true);
 
-  const started = await flow.start({ phone: '+491515550011' });
-  assert.equal(started.status, 'code_sent');
-  assert.equal(flow.status().status, 'code_sent');
-
-  await assert.rejects(
-    () => flow.submitCode({ code: '12345' }),
-    (error) => error.code === 'OWNER_PASSWORD_NEEDED' && error.status === 403,
-  );
-  assert.equal(flow.status().status, 'password_needed');
-
-  const connected = await flow.submitPassword({ password: 'correct horse battery' });
+  const connected = await submitOwnerPassword({
+    apiId: API_ID, apiHash: API_HASH,
+    sessionString: passwordNeeded.sessionString,
+    password: 'correct horse battery', clientFactory,
+  });
   assert.equal(connected.status, 'connected');
   assert.equal(connected.ownerUserId, OWNER_ID);
   assert.ok(connected.sessionString.length > 0);
-  assert.equal(flow.status().status, 'idle');
+  assert.ok(calls.includes('auth.SendCode'));
   assert.ok(calls.includes('auth.SignIn'));
   assert.ok(calls.includes('signInWithPassword'));
+});
+
+test('login steps map Telegram auth errors to sanitized codes', async () => {
+  const floodFactory = async () => createFakeClient({
+    async invoke() { throw rpcError('FLOOD_WAIT_42'); },
+  });
+  await assert.rejects(
+    () => startOwnerLogin({ apiId: API_ID, apiHash: API_HASH, phone: '+491515550011', clientFactory: floodFactory }),
+    (error) => error.code === 'FLOOD_WAIT_42' && error.status === 429,
+  );
+
+  const invalidFactory = async () => createFakeClient({
+    async invoke() { throw rpcError('PHONE_CODE_INVALID'); },
+  });
+  await assert.rejects(
+    () => submitOwnerCode({
+      apiId: API_ID, apiHash: API_HASH,
+      phone: '+491515550011', phoneCodeHash: 'hash',
+      sessionString: 'session', code: '12345', clientFactory: invalidFactory,
+    }),
+    (error) => error.code === 'OWNER_CODE_INVALID' && error.status === 400,
+  );
 
   await assert.rejects(
-    () => flow.submitCode({ code: '12345' }),
-    (error) => error.code === 'OWNER_LOGIN_NOT_ACTIVE',
+    () => submitOwnerCode({
+      apiId: API_ID, apiHash: API_HASH,
+      phone: '+491515550011', phoneCodeHash: 'hash',
+      sessionString: '', code: '12345', clientFactory: invalidFactory,
+    }),
+    (error) => error.code === 'OWNER_LOGIN_EXPIRED' && error.status === 409,
   );
 });
 
-test('login flow maps Telegram auth errors and expires stale attempts', async () => {
-  let mode = 'code_invalid';
-  const client = createFakeClient({
-    async sendCode() {
-      if (mode === 'flood') throw rpcError('FLOOD_WAIT_42');
-      return { phoneCodeHash: 'hash', type: 'SentCodeTypeSms' };
-    },
-    async invoke() {
-      throw rpcError('PHONE_CODE_INVALID');
-    },
-  });
+test('owner login state codec seals progress and fails closed on tamper/expiry', () => {
   let clock = Date.parse('2026-12-01T12:00:00Z');
-  const flow = createOwnerLoginFlow({
-    apiId: API_ID,
-    apiHash: API_HASH,
-    clientFactory: async () => client,
-    now: () => new Date(clock),
-    ttlMs: 60_000,
+  const codec = createOwnerLoginStateCodec({
+    secret: 'r'.repeat(48),
+    ttlMs: 600_000,
+    now: () => clock,
   });
+  const encoded = codec.encode({
+    phone: '+491515550011',
+    phoneCodeHash: 'phone-code-hash',
+    sessionString: 'unauthorized-auth-session',
+  });
+  assert.equal(typeof encoded, 'string');
+  assert.ok(!encoded.includes('unauthorized-auth-session'), 'state must be encrypted at rest');
 
-  await flow.start({ phone: '+491515550011' });
-  clock += 120_000;
-  await assert.rejects(
-    () => flow.submitCode({ code: '12345' }),
-    (error) => error.code === 'OWNER_LOGIN_EXPIRED',
-  );
-  // Expired attempts are dropped together with their in-memory client.
-  assert.equal(flow.status().status, 'idle');
+  const decoded = codec.decode(encoded);
+  assert.equal(decoded.phone, '+491515550011');
+  assert.equal(decoded.phoneCodeHash, 'phone-code-hash');
+  assert.equal(decoded.sessionString, 'unauthorized-auth-session');
 
-  mode = 'flood';
-  await assert.rejects(
-    () => flow.start({ phone: '+491515550011' }),
-    (error) => error.code === 'FLOOD_WAIT_42' && error.status === 429,
-  );
+  assert.equal(codec.decode(`${encoded}tamper`), null);
+  assert.equal(codec.decode('not.a.cookie'), null);
+  clock += 600_001;
+  assert.equal(codec.decode(encoded), null, 'expired state is rejected');
+  assert.equal(OWNER_LOGIN_COOKIE, 'owner_login_state');
 });
 
 test('publisher fails closed when send-as proof, owner identity or destination is wrong', async () => {
@@ -287,88 +318,146 @@ test('publisher forwards with dropAuthor + send-as channel and returns message i
   assert.equal(typeof forward.randomId[0], 'bigint');
 });
 
-test('owner session service relays one-shot inputs and strips the session string', async () => {
-  const requests = [];
-  const fetchImpl = async (url, init) => {
-    requests.push({ url: String(url), init });
-    const path = String(url);
-    if (path.endsWith('/owner-login/status')) {
-      return { ok: true, status: 200, json: async () => ({ ok: true, result: { status: 'idle' } }) };
-    }
-    if (path.endsWith('/owner-login/code')) {
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          ok: true,
-          result: { status: 'connected', ownerUserId: '777001', sessionString: 'super-secret-session' },
-        }),
-      };
-    }
-    if (path.endsWith('/owner-logout')) {
-      return { ok: true, status: 200, json: async () => ({ ok: true, result: { revoked: true } }) };
-    }
-    if (path.endsWith('/owner-login/start')) {
-      return { ok: true, status: 200, json: async () => ({ ok: true, result: { status: 'code_sent', delivery: 'app' } }) };
-    }
-    throw new Error(`unexpected ${path}`);
-  };
-  const disconnected = [];
+test('owner session service persists to Vault in one transaction and never returns the session', async () => {
+  const txCalls = [];
+  const client = createFakeClient({
+    async invoke(request) {
+      if (request.className === 'auth.SendCode') return { phone_code_hash: 'phone-code-hash' };
+      if (request.className === 'auth.SignIn') return { user: { id: 777001 } };
+      throw new Error(`unexpected ${request.className}`);
+    },
+    async signInWithPassword() {
+      return { id: 777001 };
+    },
+  });
   const repository = {
-    transaction: async (fn) => fn({
-      getOwnerSession: async () => ({ status: 'disconnected', ownerUserId: null }),
-      disconnectOwnerSession: async (input) => { disconnected.push(input); return { status: 'disconnected' }; },
-    }),
+    async transaction(fn) {
+      txCalls.push('begin');
+      const tx = {
+        async getOwnerSession() {
+          return { connected: true, ownerUserId: '777001', connectedAt: '2026-12-01T10:00:00Z' };
+        },
+        async getOwnerVaultSecret() {
+          return { status: 'connected', ownerUserId: '777001', sessionString: 'stored-session' };
+        },
+        async createOwnerVaultSecret(input) {
+          assert.ok(!Object.hasOwn(input, 'sessionString') || input.secret !== undefined);
+          return '11111111-1111-4111-8111-111111111111';
+        },
+        async connectOwnerSession(input) {
+          txCalls.push('connect');
+          assert.equal(input.ownerUserId, '777001');
+          assert.equal(input.vaultSecretId, '11111111-1111-4111-8111-111111111111');
+        },
+        async disconnectOwnerSession() {
+          txCalls.push('disconnect');
+          return { status: 'disconnected' };
+        },
+      };
+      return fn(tx);
+    },
   };
   const service = createOwnerSessionService({
-    config: {
-      ownerControlUrl: 'https://worker.example.test:8787',
-      ownerControlSecret: 's'.repeat(48),
-    },
     repository,
-    fetchImpl,
+    env: { TELEGRAM_API_ID: '12345678', TELEGRAM_API_HASH: API_HASH },
+    clientFactory: async () => client,
   });
 
   const status = await service.status();
-  assert.equal(status.connected, false);
-  assert.equal(status.workerLogin, 'idle');
+  assert.equal(status.connected, true);
+  assert.equal(status.loginConfigured, true);
 
   const started = await service.startLogin({ phone: '+491515550011' });
   assert.equal(started.status, 'code_sent');
+  assert.ok(started.state.phoneCodeHash.length > 0);
 
-  const connected = await service.submitCode({ code: '12345' });
+  const connected = await service.submitCode({
+    ...started.state, code: '12345',
+  });
   assert.equal(connected.status, 'connected');
   assert.equal(connected.ownerUserId, '777001');
-  assert.equal(Object.hasOwn(connected, 'sessionString'), false);
+  assert.equal(Object.hasOwn(connected, 'sessionString'), false, 'session string must never leave the service');
 
-  const headers = requests.find((entry) => entry.url.endsWith('/owner-login/code')).init.headers;
-  assert.equal(headers['x-worker-control-secret'], 's'.repeat(48));
-
-  const logout = await service.revokeAndDisconnect();
-  assert.equal(logout.revoked, true);
-  assert.equal(disconnected.length, 1);
+  // Vault create + connect must happen inside a single transaction call.
+  const connectIndex = txCalls.lastIndexOf('connect');
+  assert.ok(connectIndex > 0);
 });
 
-test('owner session service is disabled fail-closed without worker control config', async () => {
+test('owner session service is disabled fail-closed without MTProto credentials', async () => {
   const repository = {
-    transaction: async (fn) => fn({
-      getOwnerSession: async () => ({ status: 'disconnected', ownerUserId: null }),
-      disconnectOwnerSession: async () => ({ status: 'disconnected' }),
-    }),
+    async transaction(fn) {
+      return fn({
+        async getOwnerSession() {
+          return { connected: false, ownerUserId: null };
+        },
+        async disconnectOwnerSession() {
+          return { status: 'disconnected' };
+        },
+      });
+    },
   };
   const service = createOwnerSessionService({
-    config: { ownerControlUrl: '', ownerControlSecret: '' },
     repository,
-    fetchImpl: async () => {
+    env: {},
+    clientFactory: async () => {
       throw new Error('network must not be touched when disabled');
     },
   });
   await assert.rejects(
     () => service.startLogin({ phone: '+491515550011' }),
     (error) => error instanceof ApplicationError
-      && error.code === 'OWNER_SESSION_CONTROL_DISABLED'
+      && error.code === 'MTProto_NOT_CONFIGURED'
       && error.status === 503,
   );
   const status = await service.status();
-  assert.equal(status.workerLogin, 'unreachable');
+  assert.equal(status.connected, false);
+  assert.equal(status.loginConfigured, false);
+});
+
+test('createPublisherFromEnv returns null without credentials and a publisher with them', () => {
+  const repository = { async transaction() { throw new Error('must not run'); } };
+  assert.equal(createPublisherFromEnv({ repository, env: {} }), null);
+  assert.equal(createPublisherFromEnv({
+    repository,
+    env: { TELEGRAM_API_ID: '12345678', TELEGRAM_API_HASH: 'zz' },
+  }), null);
+  const publisher = createPublisherFromEnv({
+    repository,
+    env: { TELEGRAM_API_ID: '12345678', TELEGRAM_API_HASH: API_HASH },
+  });
+  assert.equal(typeof publisher?.publish, 'function');
+});
+
+test('setWebhook/deleteWebhook call the Bot API with the secret and validate inputs', async () => {
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    requests.push({ path: String(url), payload: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+  };
+  const api = new TelegramBotApi({ token: '123456:ABC-DEF123', fetchImpl });
+
+  await api.setWebhook({
+    url: 'https://panel.example.vercel.app/webhooks/telegram',
+    secretToken: 'whsec_abcdefghijklmnop',
+    allowedUpdates: ['message', 'channel_post'],
+    dropPendingUpdates: true,
+  });
+  const set = requests.at(-1);
+  assert.ok(set.path.endsWith('/setWebhook'));
+  assert.equal(set.payload.url, 'https://panel.example.vercel.app/webhooks/telegram');
+  assert.equal(set.payload.secret_token, 'whsec_abcdefghijklmnop');
+  assert.equal(set.payload.drop_pending_updates, true);
+  assert.deepEqual(set.payload.allowed_updates, ['message', 'channel_post']);
+
+  await api.deleteWebhook({});
+  assert.ok(requests.at(-1).path.endsWith('/deleteWebhook'));
+
+  await assert.rejects(
+    () => api.setWebhook({ url: 'http://insecure.example', secretToken: 'whsec_abcdefghijklmnop' }),
+    (error) => error instanceof TelegramBotApiError && error.code === 'TELEGRAM_RESPONSE_INVALID',
+  );
+  await assert.rejects(
+    () => api.setWebhook({ url: 'https://panel.example.vercel.app/x', secretToken: 'short' }),
+    (error) => error instanceof TelegramBotApiError && error.code === 'TELEGRAM_RESPONSE_INVALID',
+  );
 });

@@ -3,7 +3,7 @@ import { ApplicationError } from '../domain/errors.mjs';
 const PHONE_PATTERN = /^\+[1-9]\d{7,14}$/;
 const CODE_PATTERN = /^\d{3,10}(?:-[A-Za-z0-9]{3,10})?$/;
 const MAX_PASSWORD_BYTES = 1_024;
-const LOGIN_STATE_TTL_MS = 10 * 60 * 1000;
+export const OWNER_LOGIN_STATE_TTL_MS = 10 * 60 * 1000;
 
 function authError(code, status = 400) {
   return new ApplicationError(code, status);
@@ -32,6 +32,16 @@ export function normalizeOwnerPassword(value) {
   return value;
 }
 
+export function assertApiCredentials({ apiId, apiHash } = {}) {
+  if (!Number.isSafeInteger(apiId) || apiId < 1 || apiId > 2_000_000_000) {
+    throw new TypeError('A registered Telegram api_id is required');
+  }
+  if (typeof apiHash !== 'string' || !/^[0-9a-f]{32}$/i.test(apiHash)) {
+    throw new TypeError('A 32-character Telegram api_hash is required');
+  }
+  return Object.freeze({ apiId, apiHash });
+}
+
 function rpcErrorMessage(error) {
   if (!error || typeof error !== 'object') return null;
   if (typeof error.errorMessage === 'string') return error.errorMessage;
@@ -56,184 +66,174 @@ function mapLoginError(error) {
   return authError('OWNER_LOGIN_FAILED', 502);
 }
 
+function defaultClientFactory(credentials) {
+  return async ({ sessionString = '' } = {}) => createGramJsClient({ ...credentials, sessionString });
+}
+
+async function disconnectQuietly(client) {
+  try {
+    if (client && typeof client.disconnect === 'function') await client.disconnect();
+  } catch {
+    // Best effort: a dead socket must never mask the real outcome.
+  }
+}
+
+function savedSessionString(client) {
+  const sessionString = typeof client?.session?.save === 'function' ? client.session.save() : null;
+  if (typeof sessionString !== 'string' || sessionString.length < 1) {
+    throw authError('OWNER_LOGIN_FAILED', 502);
+  }
+  return sessionString;
+}
+
 /**
- * In-memory Owner login flow. The code and password never touch the database,
- * logs or the panel: the panel only relays one-shot inputs to the worker that
- * owns the MTProto client. `clientFactory` is injectable so the state machine
- * is unit-testable without a network.
+ * Serverless owner-login steps. Each step is a fresh GramJS client; the caller
+ * persists the returned state (encrypted HTTP cookie) between steps. The final
+ * session string never leaves the service layer that calls these functions.
  */
-export function createOwnerLoginFlow({
-  apiId,
-  apiHash,
-  clientFactory,
-  now = () => new Date(),
-  ttlMs = LOGIN_STATE_TTL_MS,
-} = {}) {
-  if (!Number.isSafeInteger(apiId) || apiId < 1 || apiId > 2_000_000_000) {
-    throw new TypeError('A registered Telegram api_id is required');
-  }
-  if (typeof apiHash !== 'string' || !/^[0-9a-f]{32}$/i.test(apiHash)) {
-    throw new TypeError('A 32-character Telegram api_hash is required');
-  }
-  if (typeof clientFactory !== 'function') throw new TypeError('clientFactory must be a function');
-  if (!Number.isSafeInteger(ttlMs) || ttlMs < 60_000 || ttlMs > 3_600_000) {
-    throw new TypeError('ttlMs is outside the allowed range');
-  }
-
-  let state = null;
-
-  function freshState(partial) {
-    state = Object.freeze({
-      startedAt: now().getTime(),
-      expiresAt: now().getTime() + ttlMs,
-      ...partial,
+export async function startOwnerLogin({ apiId, apiHash, phone, clientFactory } = {}) {
+  const credentials = assertApiCredentials({ apiId, apiHash });
+  const normalizedPhone = normalizeOwnerPhone(phone);
+  const factory = clientFactory ?? defaultClientFactory(credentials);
+  const client = await factory({ sessionString: '' });
+  try {
+    const { Api } = await import('telegram/tl/index.js');
+    const result = await client.invoke(new Api.auth.SendCode({
+      phoneNumber: normalizedPhone,
+      apiId: credentials.apiId,
+      apiHash: credentials.apiHash,
+      settings: new Api.CodeSettings({
+        // Never expose flash-call/push payloads to the panel: SMS only.
+        settings: [],
+      }),
+    }));
+    if (!result || typeof result.phone_code_hash !== 'string' || !result.phone_code_hash) {
+      throw authError('OWNER_LOGIN_FAILED', 502);
+    }
+    return Object.freeze({
+      phone: normalizedPhone,
+      phoneCodeHash: result.phone_code_hash,
+      sessionString: savedSessionString(client),
     });
-    return state;
+  } catch (error) {
+    if (error instanceof ApplicationError) throw error;
+    throw mapLoginError(error);
+  } finally {
+    await disconnectQuietly(client);
   }
+}
 
-  function requireLiveState(expectations = []) {
-    if (!state) throw authError('OWNER_LOGIN_NOT_ACTIVE', 409);
-    if (now().getTime() > state.expiresAt) {
-      void clearState('expired');
-      throw authError('OWNER_LOGIN_EXPIRED', 409);
-    }
-    for (const expected of expectations) {
-      if (state.phase !== expected) throw authError('OWNER_LOGIN_STATE_INVALID', 409);
-    }
-    return state;
+// Returns { status: 'connected', ownerUserId, sessionString } or
+// { status: 'password_needed', sessionString } — never throws for the
+// expected 2FA branch so the route can persist the next step.
+export async function submitOwnerCode({
+  apiId, apiHash, phone, phoneCodeHash, sessionString, code, clientFactory,
+} = {}) {
+  const credentials = assertApiCredentials({ apiId, apiHash });
+  if (typeof phone !== 'string' || !PHONE_PATTERN.test(phone)) throw authError('OWNER_PHONE_INVALID');
+  if (typeof phoneCodeHash !== 'string' || phoneCodeHash.length < 1 || phoneCodeHash.length > 256) {
+    throw authError('OWNER_LOGIN_EXPIRED', 409);
   }
-
-  async function clearState(reason) {
-    const previous = state;
-    state = null;
-    if (previous?.client && typeof previous.client.disconnect === 'function') {
-      try {
-        await previous.client.disconnect();
-      } catch {
-        // The login attempt is over; a dead socket must not leak state.
-      }
-    }
-    return reason;
+  if (typeof sessionString !== 'string' || sessionString.length < 1) {
+    throw authError('OWNER_LOGIN_EXPIRED', 409);
   }
+  const normalizedCode = normalizeOwnerCode(code);
+  const factory = clientFactory ?? defaultClientFactory(credentials);
+  const client = await factory({ sessionString });
+  try {
+    const { Api } = await import('telegram/tl/index.js');
+    let user;
+    try {
+      user = await client.invoke(new Api.auth.SignIn({
+        phoneNumber: phone,
+        phoneCodeHash,
+        phoneCode: normalizedCode,
+      }));
+    } catch (error) {
+      const message = rpcErrorMessage(error);
+      if (message === 'SESSION_PASSWORD_NEEDED') {
+        return Object.freeze({ status: 'password_needed', sessionString: savedSessionString(client) });
+      }
+      throw mapLoginError(error);
+    }
+    const authorized = user?.user ?? user;
+    const ownerUserId = authorized && typeof authorized.id === 'number' ? String(authorized.id) : null;
+    if (!ownerUserId) throw authError('OWNER_LOGIN_FAILED', 502);
+    return Object.freeze({
+      status: 'connected',
+      ownerUserId,
+      sessionString: savedSessionString(client),
+    });
+  } catch (error) {
+    if (error instanceof ApplicationError) throw error;
+    throw mapLoginError(error);
+  } finally {
+    await disconnectQuietly(client);
+  }
+}
 
-  return Object.freeze({
-    async start({ phone }) {
-      const normalizedPhone = normalizeOwnerPhone(phone);
-      await clearState('restart');
-      const client = await clientFactory({ sessionString: '' });
-      let codeResult;
-      try {
-        codeResult = await client.sendCode({ apiId, apiHash }, normalizedPhone);
-      } catch (error) {
-        await client.disconnect?.().catch(() => {});
-        throw mapLoginError(error);
-      }
-      if (!codeResult || typeof codeResult.phoneCodeHash !== 'string' || !codeResult.phoneCodeHash) {
-        await client.disconnect?.().catch(() => {});
-        throw authError('OWNER_LOGIN_FAILED', 502);
-      }
-      const delivery = typeof codeResult.type === 'string' ? codeResult.type : 'unknown';
-      freshState({
-        phase: 'code_sent',
-        phone: normalizedPhone,
-        phoneCodeHash: codeResult.phoneCodeHash,
-        client,
-      });
-      return Object.freeze({ status: 'code_sent', delivery });
-    },
-
-    async submitCode({ code }) {
-      const current = requireLiveState(['code_sent']);
-      const normalizedCode = normalizeOwnerCode(code);
-      const { Api } = await import('telegram/tl/index.js');
-      let user;
-      try {
-        user = await current.client.invoke(new Api.auth.SignIn({
-          phoneNumber: current.phone,
-          phoneCodeHash: current.phoneCodeHash,
-          phoneCode: normalizedCode,
-        }));
-      } catch (error) {
-        const message = rpcErrorMessage(error);
-        if (message === 'SESSION_PASSWORD_NEEDED') {
-          freshState({ ...current, phase: 'password_needed' });
-          throw authError('OWNER_PASSWORD_NEEDED', 403);
-        }
-        if (message === 'PHONE_CODE_EXPIRED' || message === 'PHONE_CODE_INVALID') {
-          await clearState('invalid_code');
-        }
-        throw mapLoginError(error);
-      }
-      const authorized = user?.user ?? user;
-      const ownerUserId = authorized && typeof authorized.id === 'number' ? String(authorized.id) : null;
-      if (!ownerUserId) {
-        await clearState('bad_user');
-        throw authError('OWNER_LOGIN_FAILED', 502);
-      }
-      const sessionString = typeof current.client.session?.save === 'function'
-        ? current.client.session.save()
-        : null;
-      if (typeof sessionString !== 'string' || sessionString.length < 1) {
-        await clearState('no_session');
-        throw authError('OWNER_LOGIN_FAILED', 502);
-      }
-      const client = current.client;
-      state = null;
-      return Object.freeze({ status: 'connected', ownerUserId, sessionString, client });
-    },
-
-    async submitPassword({ password }) {
-      const current = requireLiveState(['password_needed']);
-      const normalizedPassword = normalizeOwnerPassword(password);
-      const { Api } = await import('telegram/tl/index.js');
-      let user;
-      try {
-        // GramJS computes SRP and runs auth.checkPassword from this callback.
-        user = await current.client.signInWithPassword(
-          { apiId, apiHash },
-          {
-            password: async () => normalizedPassword,
-            onError: async (error) => {
-              const message = rpcErrorMessage(error);
-              if (message === 'PASSWORD_HASH_INVALID') throw authError('OWNER_PASSWORD_INVALID', 400);
-              throw mapLoginError(error);
-            },
+export async function submitOwnerPassword({
+  apiId, apiHash, sessionString, password, clientFactory,
+} = {}) {
+  const credentials = assertApiCredentials({ apiId, apiHash });
+  if (typeof sessionString !== 'string' || sessionString.length < 1) {
+    throw authError('OWNER_LOGIN_EXPIRED', 409);
+  }
+  const normalizedPassword = normalizeOwnerPassword(password);
+  const factory = clientFactory ?? defaultClientFactory(credentials);
+  const client = await factory({ sessionString });
+  try {
+    let user;
+    try {
+      // GramJS computes SRP and runs auth.checkPassword from this callback.
+      user = await client.signInWithPassword(
+        { apiId: credentials.apiId, apiHash: credentials.apiHash },
+        {
+          password: async () => normalizedPassword,
+          onError: async (error) => {
+            const message = rpcErrorMessage(error);
+            if (message === 'PASSWORD_HASH_INVALID') throw authError('OWNER_PASSWORD_INVALID', 400);
+            throw mapLoginError(error);
           },
-        );
-      } catch (error) {
-        if (error instanceof ApplicationError) throw error;
-        throw mapLoginError(error);
-      } finally {
-        // Best effort: drop the local reference to the password.
-        normalizedPassword.replace(/./g, ' ');
-      }
-      const ownerUserId = user && typeof user.id === 'number' ? String(user.id) : null;
-      if (!ownerUserId) {
-        await clearState('bad_user');
-        throw authError('OWNER_LOGIN_FAILED', 502);
-      }
-      const sessionString = typeof current.client.session?.save === 'function'
-        ? current.client.session.save()
-        : null;
-      if (typeof sessionString !== 'string' || sessionString.length < 1) {
-        await clearState('no_session');
-        throw authError('OWNER_LOGIN_FAILED', 502);
-      }
-      const client = current.client;
-      state = null;
-      return Object.freeze({ status: 'connected', ownerUserId, sessionString, client });
-    },
+        },
+      );
+    } catch (error) {
+      if (error instanceof ApplicationError) throw error;
+      throw mapLoginError(error);
+    } finally {
+      // Best effort: drop the local reference to the password.
+      normalizedPassword.replace(/./g, ' ');
+    }
+    const ownerUserId = user && typeof user.id === 'number' ? String(user.id) : null;
+    if (!ownerUserId) throw authError('OWNER_LOGIN_FAILED', 502);
+    return Object.freeze({
+      status: 'connected',
+      ownerUserId,
+      sessionString: savedSessionString(client),
+    });
+  } catch (error) {
+    if (error instanceof ApplicationError) throw error;
+    throw mapLoginError(error);
+  } finally {
+    await disconnectQuietly(client);
+  }
+}
 
-    async cancel() {
-      return clearState('cancelled');
-    },
-
-    status() {
-      if (!state) return Object.freeze({ status: 'idle' });
-      if (now().getTime() > state.expiresAt) return Object.freeze({ status: 'expired' });
-      return Object.freeze({ status: state.phase });
-    },
-  });
+// Best-effort invalidation of the MTProto session on Telegram's side.
+export async function revokeOwnerSession({ apiId, apiHash, sessionString, clientFactory } = {}) {
+  const credentials = assertApiCredentials({ apiId, apiHash });
+  if (typeof sessionString !== 'string' || sessionString.length < 1) return false;
+  const factory = clientFactory ?? defaultClientFactory(credentials);
+  const client = await factory({ sessionString });
+  try {
+    const { Api } = await import('telegram/tl/index.js');
+    await client.invoke(new Api.auth.LogOut({}));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await disconnectQuietly(client);
+  }
 }
 
 /** Load GramJS lazily so panel-only processes never pay for it. */

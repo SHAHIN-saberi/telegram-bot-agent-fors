@@ -144,6 +144,13 @@
               <p class="fine-print">پس از ارسال، فیلد فوراً پاک می‌شود. توکن را در گفتگو یا فایل متنی قرار ندهید.</p>
             </form>
             <div class="panel-actions"><button class="button button-outline button-danger" id="disconnect-token" type="button" hidden>قطع اتصال بات</button><span class="stepup-status" id="stepup-status"></span></div>
+            <div class="webhook-row">
+              <div><span>دریافت پیام (Webhook)</span><strong id="webhook-status">در حال بررسی</strong></div>
+              <div class="panel-actions">
+                <button class="button button-outline button-compact" id="enable-webhook" type="button" hidden>فعال‌سازی Webhook</button>
+                <button class="button button-outline button-quiet button-compact" id="disable-webhook" type="button" hidden>غیرفعال‌سازی Webhook</button>
+              </div>
+            </div>
           </section>
 
           <aside class="panel-card security-card" aria-labelledby="security-card-title">
@@ -238,6 +245,7 @@
                 <option value="publish_uncertain">نامطمئن</option>
               </select>
               <button class="text-button" id="refresh-submissions" type="button">بازخوانی</button>
+              <button class="text-button" id="drain-queue" type="button">تخلیهٔ صف</button>
             </div>
           </div>
           <ul class="data-list" id="submissions-list"><li class="data-empty">در حال بارگذاری…</li></ul>

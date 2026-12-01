@@ -313,6 +313,47 @@ export class TelegramBotApi {
     return response;
   }
 
+  async setWebhook({ url, secretToken, allowedUpdates = [], dropPendingUpdates = false }) {
+    if (typeof url !== 'string' || !url.startsWith('https://') || url.length > 512) {
+      throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+    }
+    if (typeof secretToken !== 'string' || !/^[A-Za-z0-9_-]{6,256}$/.test(secretToken)) {
+      throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+    }
+    const payload = {
+      url,
+      secret_token: secretToken,
+      drop_pending_updates: dropPendingUpdates === true,
+      allowed_updates: Array.isArray(allowedUpdates) && allowedUpdates.length > 0
+        ? allowedUpdates.slice(0, 20)
+        : undefined,
+    };
+    const result = await this.#request('setWebhook', payload);
+    if (result !== true) throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+    return true;
+  }
+
+  async deleteWebhook({ dropPendingUpdates = false } = {}) {
+    const result = await this.#request('deleteWebhook', {
+      drop_pending_updates: dropPendingUpdates === true,
+    });
+    if (result !== true) throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+    return true;
+  }
+
+  async getWebhookInfo() {
+    const result = await this.#request('getWebhookInfo', {});
+    if (!result || typeof result.url !== 'string') {
+      throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+    }
+    return Object.freeze({
+      url: boundedText(result.url, 512),
+      pendingUpdateCount: Number.isSafeInteger(result.pending_update_count)
+        ? result.pending_update_count : 0,
+      lastErrorMessage: typeof result.last_error_message === 'string' ? 'present' : null,
+    });
+  }
+
   async #request(method, payload) {
     const url = new URL(`/bot${this.#token}/${method}`, API_ORIGIN);
     const controller = new AbortController();

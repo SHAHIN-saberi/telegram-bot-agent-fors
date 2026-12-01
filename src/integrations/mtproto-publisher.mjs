@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ApplicationError } from '../domain/errors.mjs';
 import { buildPublishCommand, PUBLISH_UNCERTAIN } from '../domain/publish-policy.mjs';
-import { createGramJsClient } from './mtproto-session.mjs';
+import { createGramJsClient, resolveMtprotoCredentials } from './mtproto-session.mjs';
 
 function publishError(code, status = 502) {
   return new ApplicationError(code, status);
@@ -263,13 +263,18 @@ export function createMtprotoPublisher({
   });
 }
 
-// Vercel-only helper: a publisher bound to env credentials, or null when the
-// Owner MTProto credentials are absent (publish jobs then defer safely).
+// Vercel-only helper: a publisher bound to resolved credentials (env override
+// or the published Telegram Desktop default), or null when an override is
+// invalid — publish jobs then defer safely instead of guessing.
 export function createPublisherFromEnv({ repository, env = process.env, clientFactory } = {}) {
-  const apiId = Number.parseInt(env.TELEGRAM_API_ID, 10);
-  const apiHash = String(env.TELEGRAM_API_HASH ?? '');
-  if (!Number.isSafeInteger(apiId) || apiId < 1 || !/^[0-9a-f]{32}$/i.test(apiHash)) return null;
+  let credentials;
+  try {
+    credentials = resolveMtprotoCredentials(env);
+  } catch {
+    return null;
+  }
   if (!repository || typeof repository.transaction !== 'function') return null;
+  const { apiId, apiHash } = credentials;
   return createMtprotoPublisher({
     apiId,
     apiHash,

@@ -54,15 +54,11 @@ const errorText = new Map([
   ['TELEGRAM_CLIENT_UNAVAILABLE', 'کلاینت تلگرام در دسترس نیست؛ اتصال بات را بررسی کنید.'],
   ['INVALID_DESTINATION_SELECTION', 'این چت برای این نقش و محیط مجاز نیست.'],
   ['OWNER_LOGIN_UNAVAILABLE', 'ورود Owner در دسترس نیست؛ رمز رمزنگاری پنل تنظیم نشده است.'],
-  ['OWNER_LOGIN_NOT_ACTIVE', 'ورود Owner فعال نیست؛ ابتدا کد را درخواست کنید.'],
-  ['OWNER_LOGIN_EXPIRED', 'زمان ورود Owner تمام شد؛ دوباره شروع کنید.'],
-  ['OWNER_LOGIN_STATE_INVALID', 'مرحلهٔ ورود Owner نامعتبر است؛ فرم را دوباره باز کنید.'],
-  ['OWNER_PHONE_INVALID', 'شمارهٔ تلفن با کد کشور و قالب معتبر وارد نشده است.'],
-  ['OWNER_CODE_INVALID', 'کد ورود معتبر نیست یا منقضی شده است.'],
-  ['OWNER_PASSWORD_INVALID', 'رمز دو مرحله‌ای معتبر نیست.'],
-  ['OWNER_PASSWORD_NEEDED', 'این حساب رمز دو مرحله‌ای دارد؛ آن را وارد کنید.'],
+  ['OWNER_LOGIN_EXPIRED', 'کد QR منقضی شد؛ دوباره بسازید.'],
   ['OWNER_LOGIN_FAILED', 'ورود Owner ناموفق بود؛ تلگرام پاسخ معتبری نداد.'],
-  ['MTProto_NOT_CONFIGURED', 'MTProto پیکربندی نشده است (TELEGRAM_API_ID/HASH).'],
+  ['OWNER_QR_FAILED', 'ساخت یا تأیید QR ناموفق بود؛ دوباره تلاش کنید.'],
+  ['MTProto_NOT_CONFIGURED', 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID/HASH را در Vercel بررسی کنید.'],
+  ['MTProto_API_CREDENTIALS_INVALID', 'کلاینت MTProto رد شد؛ TELEGRAM_API_ID و TELEGRAM_API_HASH معتبر در Vercel تنظیم کنید.'],
   ['WEBHOOK_SECRET_MISSING', 'رمز Webhook در محیط سرور تنظیم نشده است؛ فعال‌سازی ممکن نیست.'],
   ['WEBHOOK_REGISTRATION_FAILED', 'تلگرام Webhook را ثبت نکرد؛ کمی بعد دوباره تلاش کنید.'],
   ['SEND_AS_CHANNEL_REQUIRED', 'ارسال به‌عنوان کانال تأیید نشد؛ مقصد را بررسی کنید.'],
@@ -795,14 +791,9 @@ async function refreshTelegramAdmins() {
 }
 
 function setOwnerLoginPhase(phase) {
-  document.getElementById('owner-code-form').hidden = phase !== 'code_sent';
-  document.getElementById('owner-password-form').hidden = phase !== 'password_needed';
-  document.getElementById('owner-login-form').hidden = phase === 'code_sent'
-    || phase === 'password_needed' || phase === 'unconfigured';
-  document.getElementById('owner-cancel-login').hidden = phase === 'idle' || phase === 'expired'
-    || phase === 'unreachable' || phase === 'unconfigured';
-  if (phase === 'code_sent') document.getElementById('owner-code').focus();
-  if (phase === 'password_needed') document.getElementById('owner-password').focus();
+  document.getElementById('owner-qr').hidden = phase !== 'qr';
+  document.getElementById('owner-login-form').hidden = phase === 'qr' || phase === 'unconfigured';
+  document.getElementById('owner-cancel-login').hidden = phase !== 'qr';
 }
 
 async function refreshOwnerSession() {
@@ -819,13 +810,14 @@ async function refreshOwnerSession() {
     document.getElementById('owner-disconnect').hidden = !connected;
     const hint = document.getElementById('owner-control-hint');
     if (connected) {
+      stopOwnerQrPoll();
       hint.textContent = '';
       setOwnerLoginPhase('idle');
     } else if (session.loginConfigured === false) {
-      hint.textContent = 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID و TELEGRAM_API_HASH را در Vercel تنظیم کنید.';
+      hint.textContent = 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID/HASH معتبر در Vercel تنظیم کنید.';
       setOwnerLoginPhase('unconfigured');
-    } else {
-      hint.textContent = 'برای شروع، شمارهٔ مالک را وارد و کد را دریافت کنید.';
+    } else if (!ownerQrPollTimer) {
+      hint.textContent = 'برای ورود، کد QR را بسازید و با تلفن اصلی اسکن کنید.';
       setOwnerLoginPhase('idle');
     }
   } catch (error) {
@@ -883,79 +875,66 @@ document.getElementById('telegram-admin-form').addEventListener('submit', async 
   }
 });
 
+let ownerQrPollTimer = null;
+
+function stopOwnerQrPoll() {
+  if (ownerQrPollTimer) {
+    clearInterval(ownerQrPollTimer);
+    ownerQrPollTimer = null;
+  }
+}
+
+async function pollOwnerQr() {
+  try {
+    const result = await api('/api/admin/owner-session/qr/poll', { method: 'POST', body: {} });
+    const login = result.login ?? {};
+    if (login.status === 'connected') {
+      stopOwnerQrPoll();
+      showToast(`نشست Owner وصل شد (شناسه ${login.ownerUserId}).`);
+      document.getElementById('owner-control-hint').textContent = '';
+      await refreshOwnerSession();
+      return;
+    }
+    if (login.status === 'waiting') {
+      if (login.qrDataUrl) document.getElementById('owner-qr-image').src = login.qrDataUrl;
+      return;
+    }
+    stopOwnerQrPoll();
+  } catch (error) {
+    stopOwnerQrPoll();
+    setOwnerLoginPhase('idle');
+    showToast(describeError(error), true);
+    await refreshOwnerSession().catch(() => {});
+  }
+}
+
 document.getElementById('owner-login-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const button = document.getElementById('owner-start-login');
-  setBusy(button, true, 'در حال ارسال…');
+  setBusy(button, true, 'در حال ساخت کد…');
   try {
-    const result = await api('/api/admin/owner-session/start', {
-      method: 'POST',
-      body: { phone: document.getElementById('owner-phone').value.trim() },
-    });
-    showToast('کد ورود ارسال شد.');
-    setOwnerLoginPhase(result.login?.status ?? 'code_sent');
-  } catch (error) {
-    showToast(describeError(error), true);
-  } finally {
-    setBusy(button, false, 'ارسال کد ورود');
-  }
-});
-
-document.getElementById('owner-code-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const button = document.getElementById('owner-submit-code');
-  const input = document.getElementById('owner-code');
-  const code = input.value.trim();
-  setBusy(button, true, 'در حال تأیید…');
-  try {
-    const result = await api('/api/admin/owner-session/code', { method: 'POST', body: { code } });
-    input.value = '';
-    if (result.login?.status === 'password_needed') {
-      setOwnerLoginPhase('password_needed');
+    const result = await api('/api/admin/owner-session/qr/start', { method: 'POST', body: {} });
+    const login = result.login ?? {};
+    if (login.status === 'connected') {
+      showToast(`نشست Owner وصل شد (شناسه ${login.ownerUserId}).`);
+      await refreshOwnerSession();
       return;
     }
-    if (result.login?.status === 'connected') {
-      showToast(`نشست Owner وصل شد (شناسه ${result.login.ownerUserId}).`);
-      document.getElementById('owner-phone').value = '';
-    }
-    await refreshOwnerSession();
+    document.getElementById('owner-qr-image').src = login.qrDataUrl;
+    setOwnerLoginPhase('qr');
+    document.getElementById('owner-control-hint').textContent = '';
+    stopOwnerQrPoll();
+    ownerQrPollTimer = setInterval(() => { void pollOwnerQr(); }, 2500);
+    showToast('کد QR ساخته شد؛ با تلفن اصلی اسکن کنید.');
   } catch (error) {
-    input.value = '';
-    if (error.code === 'OWNER_PASSWORD_NEEDED') {
-      setOwnerLoginPhase('password_needed');
-      return;
-    }
     showToast(describeError(error), true);
-    await refreshOwnerSession();
   } finally {
-    setBusy(button, false, 'تأیید کد');
-  }
-});
-
-document.getElementById('owner-password-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const button = document.getElementById('owner-submit-password');
-  const input = document.getElementById('owner-password');
-  const password = input.value;
-  setBusy(button, true, 'در حال اتصال…');
-  try {
-    const result = await api('/api/admin/owner-session/password', { method: 'POST', body: { password } });
-    input.value = '';
-    if (result.login?.status === 'connected') {
-      showToast(`نشست Owner وصل شد (شناسه ${result.login.ownerUserId}).`);
-      document.getElementById('owner-phone').value = '';
-    }
-    await refreshOwnerSession();
-  } catch (error) {
-    input.value = '';
-    showToast(describeError(error), true);
-    await refreshOwnerSession();
-  } finally {
-    setBusy(button, false, 'اتصال نشست');
+    setBusy(button, false, 'نمایش کد QR ورود');
   }
 });
 
 document.getElementById('owner-cancel-login').addEventListener('click', async () => {
+  stopOwnerQrPoll();
   try {
     await api('/api/admin/owner-session/cancel', { method: 'POST', body: {} });
     showToast('ورود Owner لغو شد.');
@@ -967,6 +946,7 @@ document.getElementById('owner-cancel-login').addEventListener('click', async ()
 
 document.getElementById('owner-disconnect').addEventListener('click', async (event) => {
   if (!window.confirm('نشست Owner قطع و در تلگرام ابطال شود؟ انتشار تا ورود دوباره غیرفعال می‌شود.')) return;
+  stopOwnerQrPoll();
   const button = event.currentTarget;
   setBusy(button, true, 'در حال قطع…');
   try {

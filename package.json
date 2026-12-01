@@ -18,6 +18,7 @@
     "@simplewebauthn/server": "13.3.3",
     "argon2": "0.45.2",
     "pg": "8.23.1",
+    "qrcode": "1.5.4",
     "telegram": "2.26.22"
   },
   "devDependencies": {

@@ -1,15 +1,14 @@
 import { ApplicationError } from '../domain/errors.mjs';
 import {
-  assertApiCredentials,
-  normalizeOwnerPhone,
+  pollQrLogin,
+  requestQrLogin,
+  resolveMtprotoCredentials,
   revokeOwnerSession,
-  startOwnerLogin,
-  submitOwnerCode,
-  submitOwnerPassword,
 } from '../integrations/mtproto-session.mjs';
 
-// In-process, serverless-safe Owner MTProto login service. Login progress
-// (phoneCodeHash + the unauthorized auth session) lives in an encrypted
+// In-process, serverless-safe Owner MTProto login service using QR scanning
+// (account session method): the phone that is already logged in scans the code,
+// so no SMS/2FA round trip happens here. Login progress lives in an encrypted
 // HTTP cookie owned by the route layer; the authorized session string is
 // written straight into the Vault and never returned to any caller.
 export function createOwnerSessionService({
@@ -24,10 +23,7 @@ export function createOwnerSessionService({
 
   let credentials = null;
   try {
-    credentials = assertApiCredentials({
-      apiId: Number.parseInt(env.TELEGRAM_API_ID, 10),
-      apiHash: String(env.TELEGRAM_API_HASH ?? ''),
-    });
+    credentials = resolveMtprotoCredentials(env);
   } catch {
     credentials = null;
   }
@@ -55,51 +51,61 @@ export function createOwnerSessionService({
       return toStatus(session);
     },
 
-    // Step 1: request the login code. Returns the state the route must keep
-    // in its encrypted cookie until the next step.
-    async startLogin({ phone } = {}) {
-      const state = await startOwnerLogin({
+    // Step 1: mint a QR login token bound to a fresh auth session.
+    async startQrLogin() {
+      const outcome = await requestQrLogin({
         apiId: credentials?.apiId,
         apiHash: credentials?.apiHash,
-        phone: normalizeOwnerPhone(phone),
+        sessionString: '',
         clientFactory: factory(),
       });
-      return Object.freeze({ status: 'code_sent', state });
-    },
-
-    // Step 2: submit the code. 'connected' persists to Vault immediately;
-    // 'password_needed' returns a refreshed state for the cookie.
-    async submitCode({ phone, phoneCodeHash, sessionString, code } = {}) {
-      const outcome = await submitOwnerCode({
-        apiId: credentials?.apiId,
-        apiHash: credentials?.apiHash,
-        phone,
-        phoneCodeHash,
-        sessionString,
-        code,
-        clientFactory: factory(),
-      });
-      if (outcome.status === 'connected') {
-        await persistConnected({ ownerUserId: outcome.ownerUserId, sessionString: outcome.sessionString });
+      if (outcome.status !== 'qr') {
+        // Extremely rare: the export returned an authorization immediately.
+        await persistConnected({
+          ownerUserId: outcome.ownerUserId,
+          sessionString: outcome.sessionString,
+        });
         return Object.freeze({ status: 'connected', ownerUserId: outcome.ownerUserId });
       }
       return Object.freeze({
-        status: 'password_needed',
-        state: Object.freeze({ phone, phoneCodeHash, sessionString: outcome.sessionString }),
+        status: 'qr',
+        state: Object.freeze({
+          phase: 'qr',
+          token: outcome.token,
+          expiresAt: outcome.expiresAt,
+          sessionString: outcome.sessionString,
+        }),
       });
     },
 
-    // Step 3: submit the 2FA password. Persists to Vault and returns only status.
-    async submitPassword({ sessionString, password } = {}) {
-      const outcome = await submitOwnerPassword({
+    // Step 2: poll the same auth session until the phone confirms the scan.
+    async pollQrLogin(state) {
+      if (!state || typeof state.sessionString !== 'string' || state.sessionString.length < 1) {
+        throw new ApplicationError('OWNER_LOGIN_EXPIRED', 409);
+      }
+      const outcome = await pollQrLogin({
         apiId: credentials?.apiId,
         apiHash: credentials?.apiHash,
-        sessionString,
-        password,
+        sessionString: state.sessionString,
         clientFactory: factory(),
       });
-      await persistConnected({ ownerUserId: outcome.ownerUserId, sessionString: outcome.sessionString });
-      return Object.freeze({ status: 'connected', ownerUserId: outcome.ownerUserId });
+      if (outcome.status === 'connected') {
+        await persistConnected({
+          ownerUserId: outcome.ownerUserId,
+          sessionString: outcome.sessionString,
+        });
+        return Object.freeze({ status: 'connected', ownerUserId: outcome.ownerUserId });
+      }
+      return Object.freeze({
+        status: 'waiting',
+        state: Object.freeze({
+          phase: 'qr',
+          token: outcome.token,
+          expiresAt: outcome.expiresAt,
+          sessionString: outcome.sessionString,
+        }),
+        tokenRotated: outcome.token !== state.token,
+      });
     },
 
     async revokeAndDisconnect() {

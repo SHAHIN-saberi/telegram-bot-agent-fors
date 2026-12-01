@@ -205,25 +205,18 @@
               <div><p class="card-kicker">انتشار MTProto</p><h2 id="owner-session-title">نشست مالک (Owner)</h2></div>
               <span class="status-pill status-neutral" id="owner-session-status"><span class="status-dot"></span><span>در حال بررسی</span></span>
             </div>
-            <p class="integration-copy">برای انتشار روی کانال، نشست MTProto حساب مالک لازم است. کد و رمز ورود فقط به worker وصل می‌شوند و هرگز در مرورگر یا پایگاه‌داده ذخیره نمی‌شوند؛ رشتهٔ نشست فقط در Vault نگه‌داری می‌شود.</p>
+            <p class="integration-copy">برای انتشار روی کانال، نشست MTProto حساب مالک لازم است. ورود با اسکن QR از تلفنِ اصلیِ شما انجام می‌شود (بدون کد پیامکی و بدون ثبت API در تلگرام)؛ رشتهٔ نشست فقط در Vault نگه‌داری می‌شود و هرگز به مرورگر یا پایگاه‌داده برنمی‌گردد.</p>
             <div class="integration-meta">
               <div><span>شناسهٔ مالک</span><strong id="owner-user-id">—</strong></div>
               <div><span>آخرین اتصال</span><strong id="owner-connected-at">—</strong></div>
             </div>
             <form class="inline-form" id="owner-login-form" autocomplete="off">
-              <label class="field"><span>شمارهٔ تلفن مالک <small>با کد کشور</small></span>
-                <input id="owner-phone" dir="ltr" placeholder="+49…" required maxlength="24">
-              </label>
-              <button class="button button-primary" id="owner-start-login" type="submit">ارسال کد ورود</button>
+              <button class="button button-primary" id="owner-start-login" type="submit">نمایش کد QR ورود</button>
             </form>
-            <form class="inline-form" id="owner-code-form" autocomplete="one-time-code" hidden>
-              <label class="field"><span>کد دریافتی</span><input id="owner-code" dir="ltr" inputmode="numeric" required maxlength="32"></label>
-              <button class="button button-primary" id="owner-submit-code" type="submit">تأیید کد</button>
-            </form>
-            <form class="inline-form" id="owner-password-form" autocomplete="off" hidden>
-              <label class="field"><span>رمز دو مرحله‌ای (در صورت وجود)</span><input id="owner-password" type="password" dir="ltr" required maxlength="1024"></label>
-              <button class="button button-primary" id="owner-submit-password" type="submit">اتصال نشست</button>
-            </form>
+            <div class="owner-qr" id="owner-qr" hidden>
+              <img id="owner-qr-image" alt="کد QR ورود مالک" width="240" height="240">
+              <p class="fine-print" id="owner-qr-hint">با تلفن اصلیِ تلگرام، این کد را با دوربین اسکن کنید تا نشست ساخته شود. کد هر چند ثانیه تازه می‌شود؛ صفحه را باز نگه دارید.</p>
+            </div>
             <div class="panel-actions">
               <button class="button button-outline button-quiet" id="owner-cancel-login" type="button" hidden>لغو ورود</button>
               <button class="button button-outline button-danger" id="owner-disconnect" type="button" hidden>قطع و ابطال نشست</button>

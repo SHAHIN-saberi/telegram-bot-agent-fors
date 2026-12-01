@@ -5,6 +5,8 @@ import { createOwnerSessionService } from '../services/owner-session-service.mjs
 import { createOutboxDispatcher } from '../services/outbox-dispatcher.mjs';
 import { createPublisherFromEnv } from '../integrations/mtproto-publisher.mjs';
 import { createOwnerLoginStateCodec, OWNER_LOGIN_COOKIE } from '../security/owner-login-state.mjs';
+import { qrLoginUrl } from '../integrations/mtproto-session.mjs';
+import QRCode from 'qrcode';
 import { TelegramBotApi } from '../integrations/telegram-bot-api.mjs';
 import {
   ensureOriginHeader,
@@ -37,9 +39,8 @@ const POST_ROUTES = new Set([
   '/submission-decision',
   '/destinations',
   '/telegram-admins',
-  '/owner-session/start',
-  '/owner-session/code',
-  '/owner-session/password',
+  '/owner-session/qr/start',
+  '/owner-session/qr/poll',
   '/owner-session/cancel',
   '/owner-session/disconnect',
   '/webhook/enable',
@@ -76,6 +77,19 @@ function ownerLoginCookieHeader(config, value, maxAgeSeconds) {
   ];
   if (config.secureCookies) attrs.push('Secure');
   return attrs.join('; ');
+}
+
+async function qrDataUrl(token) {
+  try {
+    return await QRCode.toDataURL(qrLoginUrl(token), {
+      width: 300,
+      margin: 2,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#1f2d3d', light: '#ffffff' },
+    });
+  } catch {
+    throw new ApplicationError('OWNER_QR_FAILED', 502);
+  }
 }
 
 function parseLimit(value, fallback = 50) {
@@ -273,49 +287,54 @@ export function createAdminHandler({
 
       const service = ownerService();
       const clearLoginCookie = ownerLoginCookieHeader(config, '', 0);
-      if (route === '/owner-session/start') {
+      const loginCookieMaxAge = Math.floor((loginStateCodec?.ttlMs ?? 600_000) / 1000);
+      if (route === '/owner-session/qr/start') {
         if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
-        const body = await readJsonBody(req);
-        const result = await service.startLogin({ phone: body.phone });
-        send(res, 200, { ok: true, login: { status: result.status, delivery: null } }, {
+        const result = await service.startQrLogin();
+        if (result.status === 'connected') {
+          send(res, 200, {
+            ok: true,
+            login: { status: 'connected', ownerUserId: result.ownerUserId ?? null },
+          }, { 'set-cookie': clearLoginCookie });
+          return;
+        }
+        const image = await qrDataUrl(result.state.token);
+        send(res, 200, {
+          ok: true,
+          login: { status: 'qr', qrDataUrl: image, expiresAt: result.state.expiresAt },
+        }, {
           'set-cookie': ownerLoginCookieHeader(
-            config, loginStateCodec.encode(result.state), Math.floor(loginStateCodec.ttlMs / 1000),
+            config, loginStateCodec.encode(result.state), loginCookieMaxAge,
           ),
         });
         return;
       }
-      if (route === '/owner-session/code') {
+      if (route === '/owner-session/qr/poll') {
         if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
         const state = loginStateCodec.decode(readCookieValue(req, OWNER_LOGIN_COOKIE));
         if (!state) throw new ApplicationError('OWNER_LOGIN_EXPIRED', 409);
-        const body = await readJsonBody(req);
-        const result = await service.submitCode({ ...state, code: body.code });
-        if (result.status === 'password_needed') {
-          send(res, 200, { ok: true, login: { status: 'password_needed' } }, {
-            'set-cookie': ownerLoginCookieHeader(
-              config, loginStateCodec.encode(result.state), Math.floor(loginStateCodec.ttlMs / 1000),
-            ),
-          });
+        const result = await service.pollQrLogin(state);
+        if (result.status === 'connected') {
+          send(res, 200, {
+            ok: true,
+            login: { status: 'connected', ownerUserId: result.ownerUserId ?? null },
+          }, { 'set-cookie': clearLoginCookie });
           return;
         }
+        // Waiting: refresh the sealed cookie (the token may have rotated).
+        const image = result.tokenRotated ? await qrDataUrl(result.state.token) : null;
         send(res, 200, {
           ok: true,
-          login: { status: 'connected', ownerUserId: result.ownerUserId ?? null },
-        }, { 'set-cookie': clearLoginCookie });
-        return;
-      }
-      if (route === '/owner-session/password') {
-        if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
-        const state = loginStateCodec.decode(readCookieValue(req, OWNER_LOGIN_COOKIE));
-        if (!state) throw new ApplicationError('OWNER_LOGIN_EXPIRED', 409);
-        const body = await readJsonBody(req);
-        const result = await service.submitPassword({
-          sessionString: state.sessionString, password: body.password,
+          login: {
+            status: 'waiting',
+            qrDataUrl: image,
+            expiresAt: result.state.expiresAt,
+          },
+        }, {
+          'set-cookie': ownerLoginCookieHeader(
+            config, loginStateCodec.encode(result.state), loginCookieMaxAge,
+          ),
         });
-        send(res, 200, {
-          ok: true,
-          login: { status: 'connected', ownerUserId: result.ownerUserId ?? null },
-        }, { 'set-cookie': clearLoginCookie });
         return;
       }
       if (route === '/owner-session/cancel') {

@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 
-// AES-256-GCM sealed box for the owner-login step state that must survive
-// between serverless invocations (phoneCodeHash + unauthorized auth session).
+// AES-256-GCM sealed box for the QR login state that must survive between
+// serverless invocations (rotating qr token + the unauthorized auth session).
 // The authorized session string never goes through here: the service writes
 // it straight into the Vault.
 export const OWNER_LOGIN_COOKIE = 'owner_login_state';
@@ -21,14 +21,15 @@ export function createOwnerLoginStateCodec({
 
   function encode(state) {
     if (!state || typeof state !== 'object') throw new TypeError('state is required');
-    if (typeof state.phone !== 'string' || typeof state.phoneCodeHash !== 'string'
+    if (typeof state.token !== 'string' || state.token.length < 1 || state.token.length > 512
         || typeof state.sessionString !== 'string' || state.sessionString.length < 1) {
       throw new TypeError('incomplete owner-login state');
     }
     const payload = JSON.stringify({
-      v: 1,
-      phone: state.phone,
-      phoneCodeHash: state.phoneCodeHash,
+      v: 2,
+      phase: 'qr',
+      token: state.token,
+      expiresAt: typeof state.expiresAt === 'number' ? state.expiresAt : now() + 30_000,
       sessionString: state.sessionString,
       exp: now() + ttlMs,
     });
@@ -54,14 +55,16 @@ export function createOwnerLoginStateCodec({
         decipher.final(),
       ]).toString('utf8');
       const state = JSON.parse(payload);
-      if (!state || state.v !== 1 || typeof state.exp !== 'number' || state.exp <= now()) return null;
-      if (typeof state.phone !== 'string' || typeof state.phoneCodeHash !== 'string'
+      if (!state || state.v !== 2 || state.phase !== 'qr'
+          || typeof state.exp !== 'number' || state.exp <= now()) return null;
+      if (typeof state.token !== 'string' || state.token.length < 1 || state.token.length > 512
           || typeof state.sessionString !== 'string' || state.sessionString.length < 1) {
         return null;
       }
       return Object.freeze({
-        phone: state.phone,
-        phoneCodeHash: state.phoneCodeHash,
+        phase: 'qr',
+        token: state.token,
+        expiresAt: typeof state.expiresAt === 'number' ? state.expiresAt : 0,
         sessionString: state.sessionString,
       });
     } catch {

@@ -1,35 +1,32 @@
 import { ApplicationError } from '../domain/errors.mjs';
 
-const PHONE_PATTERN = /^\+[1-9]\d{7,14}$/;
-const CODE_PATTERN = /^\d{3,10}(?:-[A-Za-z0-9]{3,10})?$/;
-const MAX_PASSWORD_BYTES = 1_024;
 export const OWNER_LOGIN_STATE_TTL_MS = 10 * 60 * 1000;
 
 function authError(code, status = 400) {
   return new ApplicationError(code, status);
 }
 
-export function normalizeOwnerPhone(value) {
-  if (typeof value !== 'string') throw authError('OWNER_PHONE_INVALID');
-  const phone = value.replace(/[\s()-]/g, '');
-  if (!PHONE_PATTERN.test(phone)) throw authError('OWNER_PHONE_INVALID');
-  return phone;
-}
+// Telegram Desktop's publicly published api pair (client source, not a secret).
+// Used only as a default so the owner never has to register an application at
+// my.telegram.org; TELEGRAM_API_ID/TELEGRAM_API_HASH in the environment override it.
+const DESKTOP_API_ID = 2040;
+const DESKTOP_API_HASH = 'b18441a1ff607e10a989891a570bbf15';
 
-export function normalizeOwnerCode(value) {
-  if (typeof value !== 'string' || value.length > 32 || !CODE_PATTERN.test(value.trim())) {
-    throw authError('OWNER_CODE_INVALID');
+export function resolveMtprotoCredentials(env = process.env) {
+  const rawId = env.TELEGRAM_API_ID;
+  const rawHash = env.TELEGRAM_API_HASH;
+  const hasOverride = rawId !== undefined && rawId !== ''
+    || rawHash !== undefined && rawHash !== '';
+  if (!hasOverride) {
+    return Object.freeze({ apiId: DESKTOP_API_ID, apiHash: DESKTOP_API_HASH, source: 'desktop_default' });
   }
-  return value.trim();
-}
-
-export function normalizeOwnerPassword(value) {
-  if (typeof value !== 'string' || value.length < 1
-      || Buffer.byteLength(value, 'utf8') > MAX_PASSWORD_BYTES
-      || /[\u0000-\u001f\u007f]/.test(value)) {
-    throw authError('OWNER_PASSWORD_INVALID');
+  const apiId = Number.parseInt(String(rawId ?? ''), 10);
+  const apiHash = String(rawHash ?? '');
+  if (!Number.isSafeInteger(apiId) || apiId < 1 || apiId > 2_000_000_000
+      || !/^[0-9a-f]{32}$/i.test(apiHash)) {
+    throw new TypeError('TELEGRAM_API_ID/TELEGRAM_API_HASH override is present but invalid');
   }
-  return value;
+  return Object.freeze({ apiId, apiHash, source: 'env' });
 }
 
 export function assertApiCredentials({ apiId, apiHash } = {}) {
@@ -49,21 +46,17 @@ function rpcErrorMessage(error) {
   return null;
 }
 
-function mapLoginError(error) {
+function mapQrError(error) {
   const message = rpcErrorMessage(error);
   if (message) {
     const flood = /^FLOOD_WAIT_(\d+)$/.exec(message);
     if (flood) return authError(`FLOOD_WAIT_${flood[1]}`, 429);
-    if (['PHONE_CODE_INVALID', 'PHONE_CODE_EXPIRED', 'PHONE_CODE_HASH_INVALID'].includes(message)) {
-      return authError('OWNER_CODE_INVALID', 400);
+    if (['API_ID_INVALID', 'API_HASH_INVALID'].includes(message)) {
+      return authError('MTProto_API_CREDENTIALS_INVALID', 503);
     }
-    if (['PHONE_NUMBER_INVALID', 'PHONE_NUMBER_BANNED'].includes(message)) {
-      return authError('OWNER_PHONE_INVALID', 400);
-    }
-    if (message === 'PASSWORD_HASH_INVALID') return authError('OWNER_PASSWORD_INVALID', 400);
-    if (message === 'SESSION_PASSWORD_NEEDED') return authError('OWNER_PASSWORD_NEEDED', 403);
   }
-  return authError('OWNER_LOGIN_FAILED', 502);
+  if (error instanceof ApplicationError) return error;
+  return authError('OWNER_QR_FAILED', 502);
 }
 
 function defaultClientFactory(credentials) {
@@ -81,142 +74,120 @@ async function disconnectQuietly(client) {
 function savedSessionString(client) {
   const sessionString = typeof client?.session?.save === 'function' ? client.session.save() : null;
   if (typeof sessionString !== 'string' || sessionString.length < 1) {
-    throw authError('OWNER_LOGIN_FAILED', 502);
+    throw authError('OWNER_QR_FAILED', 502);
   }
   return sessionString;
 }
 
+function qrTokenString(token) {
+  if (Buffer.isBuffer(token)) return token.toString('base64url');
+  if (typeof token === 'string' && token.length > 0) {
+    return Buffer.from(token, 'base64url').toString('base64url');
+  }
+  return null;
+}
+
+export function qrLoginUrl(token) {
+  const normalized = qrTokenString(token);
+  if (!normalized) throw authError('OWNER_QR_FAILED', 502);
+  return `tg://login?token=${normalized}`;
+}
+
 /**
- * Serverless owner-login steps. Each step is a fresh GramJS client; the caller
- * persists the returned state (encrypted HTTP cookie) between steps. The final
- * session string never leaves the service layer that calls these functions.
+ * Serverless QR login steps. Each step is a fresh GramJS client bound to the
+ * same StringSession (auth-key continuity), so the phone's scan always lands on
+ * the session the caller keeps in its encrypted cookie. The authorized session
+ * string never leaves the service layer that calls these functions.
+ *
+ * Mirrors GramJS signInUserWithQrCode, but without the blocking loop:
+ * one export per invocation; the panel refreshes the QR whenever the token
+ * rotates and polls until auth.loginTokenSuccess arrives.
  */
-export async function startOwnerLogin({ apiId, apiHash, phone, clientFactory } = {}) {
+export async function requestQrLogin({ apiId, apiHash, sessionString = '', clientFactory } = {}) {
   const credentials = assertApiCredentials({ apiId, apiHash });
-  const normalizedPhone = normalizeOwnerPhone(phone);
   const factory = clientFactory ?? defaultClientFactory(credentials);
-  const client = await factory({ sessionString: '' });
+  const client = await factory({ sessionString });
   try {
     const { Api } = await import('telegram/tl/index.js');
-    const result = await client.invoke(new Api.auth.SendCode({
-      phoneNumber: normalizedPhone,
+    const result = await client.invoke(new Api.auth.ExportLoginToken({
       apiId: credentials.apiId,
       apiHash: credentials.apiHash,
-      settings: new Api.CodeSettings({
-        // Never expose flash-call/push payloads to the panel: SMS only.
-        settings: [],
-      }),
+      exceptIds: [],
     }));
-    if (!result || typeof result.phone_code_hash !== 'string' || !result.phone_code_hash) {
-      throw authError('OWNER_LOGIN_FAILED', 502);
-    }
-    return Object.freeze({
-      phone: normalizedPhone,
-      phoneCodeHash: result.phone_code_hash,
-      sessionString: savedSessionString(client),
-    });
+    return interpretExportResult(result, client);
   } catch (error) {
     if (error instanceof ApplicationError) throw error;
-    throw mapLoginError(error);
+    throw mapQrError(error);
   } finally {
     await disconnectQuietly(client);
   }
 }
 
-// Returns { status: 'connected', ownerUserId, sessionString } or
-// { status: 'password_needed', sessionString } — never throws for the
-// expected 2FA branch so the route can persist the next step.
-export async function submitOwnerCode({
-  apiId, apiHash, phone, phoneCodeHash, sessionString, code, clientFactory,
-} = {}) {
-  const credentials = assertApiCredentials({ apiId, apiHash });
-  if (typeof phone !== 'string' || !PHONE_PATTERN.test(phone)) throw authError('OWNER_PHONE_INVALID');
-  if (typeof phoneCodeHash !== 'string' || phoneCodeHash.length < 1 || phoneCodeHash.length > 256) {
-    throw authError('OWNER_LOGIN_EXPIRED', 409);
-  }
+// Polls the same auth session. Returns:
+//   { status: 'qr', token, expiresAt, sessionString }  — not scanned yet (token may rotate)
+//   { status: 'connected', ownerUserId, sessionString } — scan confirmed
+export async function pollQrLogin({ apiId, apiHash, sessionString, clientFactory } = {}) {
   if (typeof sessionString !== 'string' || sessionString.length < 1) {
     throw authError('OWNER_LOGIN_EXPIRED', 409);
   }
-  const normalizedCode = normalizeOwnerCode(code);
+  const credentials = assertApiCredentials({ apiId, apiHash });
   const factory = clientFactory ?? defaultClientFactory(credentials);
   const client = await factory({ sessionString });
   try {
     const { Api } = await import('telegram/tl/index.js');
-    let user;
-    try {
-      user = await client.invoke(new Api.auth.SignIn({
-        phoneNumber: phone,
-        phoneCodeHash,
-        phoneCode: normalizedCode,
-      }));
-    } catch (error) {
-      const message = rpcErrorMessage(error);
-      if (message === 'SESSION_PASSWORD_NEEDED') {
-        return Object.freeze({ status: 'password_needed', sessionString: savedSessionString(client) });
-      }
-      throw mapLoginError(error);
-    }
-    const authorized = user?.user ?? user;
-    const ownerUserId = authorized && typeof authorized.id === 'number' ? String(authorized.id) : null;
-    if (!ownerUserId) throw authError('OWNER_LOGIN_FAILED', 502);
-    return Object.freeze({
-      status: 'connected',
-      ownerUserId,
-      sessionString: savedSessionString(client),
-    });
+    const result = await client.invoke(new Api.auth.ExportLoginToken({
+      apiId: credentials.apiId,
+      apiHash: credentials.apiHash,
+      exceptIds: [],
+    }));
+    return interpretExportResult(result, client);
   } catch (error) {
     if (error instanceof ApplicationError) throw error;
-    throw mapLoginError(error);
+    throw mapQrError(error);
   } finally {
     await disconnectQuietly(client);
   }
 }
 
-export async function submitOwnerPassword({
-  apiId, apiHash, sessionString, password, clientFactory,
-} = {}) {
-  const credentials = assertApiCredentials({ apiId, apiHash });
-  if (typeof sessionString !== 'string' || sessionString.length < 1) {
-    throw authError('OWNER_LOGIN_EXPIRED', 409);
-  }
-  const normalizedPassword = normalizeOwnerPassword(password);
-  const factory = clientFactory ?? defaultClientFactory(credentials);
-  const client = await factory({ sessionString });
-  try {
-    let user;
-    try {
-      // GramJS computes SRP and runs auth.checkPassword from this callback.
-      user = await client.signInWithPassword(
-        { apiId: credentials.apiId, apiHash: credentials.apiHash },
-        {
-          password: async () => normalizedPassword,
-          onError: async (error) => {
-            const message = rpcErrorMessage(error);
-            if (message === 'PASSWORD_HASH_INVALID') throw authError('OWNER_PASSWORD_INVALID', 400);
-            throw mapLoginError(error);
-          },
-        },
-      );
-    } catch (error) {
-      if (error instanceof ApplicationError) throw error;
-      throw mapLoginError(error);
-    } finally {
-      // Best effort: drop the local reference to the password.
-      normalizedPassword.replace(/./g, ' ');
-    }
+async function interpretExportResult(result, client) {
+  const { Api } = await import('telegram/tl/index.js');
+  const className = result?.className;
+
+  if (className === 'auth.LoginTokenSuccess'
+      && result.authorization?.className === 'auth.Authorization') {
+    const user = result.authorization.user;
     const ownerUserId = user && typeof user.id === 'number' ? String(user.id) : null;
-    if (!ownerUserId) throw authError('OWNER_LOGIN_FAILED', 502);
+    if (!ownerUserId) throw authError('OWNER_QR_FAILED', 502);
     return Object.freeze({
       status: 'connected',
       ownerUserId,
       sessionString: savedSessionString(client),
     });
-  } catch (error) {
-    if (error instanceof ApplicationError) throw error;
-    throw mapLoginError(error);
-  } finally {
-    await disconnectQuietly(client);
   }
+
+  if (className === 'auth.LoginTokenMigrateTo') {
+    // Account home DC differs from the connected one: move and import there,
+    // exactly like GramJS signInUserWithQrCode does.
+    const dcId = result.dcId;
+    const migrateToken = result.token;
+    if (typeof client._switchDC === 'function') await client._switchDC(dcId);
+    const imported = await client.invoke(new Api.auth.ImportLoginToken({ token: migrateToken }));
+    return interpretExportResult(imported, client);
+  }
+
+  if (className === 'auth.LoginToken') {
+    const token = qrTokenString(result.token);
+    if (!token) throw authError('OWNER_QR_FAILED', 502);
+    const expiresAt = Number.isFinite(result.expires) ? result.expires * 1000 : Date.now() + 30_000;
+    return Object.freeze({
+      status: 'qr',
+      token,
+      expiresAt,
+      sessionString: savedSessionString(client),
+    });
+  }
+
+  throw authError('OWNER_QR_FAILED', 502);
 }
 
 // Best-effort invalidation of the MTProto session on Telegram's side.

@@ -196,3 +196,29 @@ button:disabled { opacity: .65; cursor: wait; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
 }
+
+/* ---- operations sections (destinations / queue / admins / owner session) ---- */
+.ops-grid { margin-top: 18px; }
+.dashboard-grid.ops-grid { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.inline-form { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); align-items: end; margin-top: 12px; }
+.inline-form .field { margin: 0; }
+.inline-form .button { height: 45px; }
+.field select { width: 100%; min-width: 0; height: 45px; padding: 0 13px; border: 1px solid #dfe6ef; border-radius: 10px; outline: none; background: #fbfcfe; color: #1e2e43; font-size: 13px; font-weight: 400; }
+.field select:focus { border-color: #6d9aff; background: white; box-shadow: 0 0 0 3px rgba(62,117,232,.11); }
+.data-list { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 8px; }
+.data-list li { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; justify-content: space-between; padding: 10px 13px; border: 1px solid #e5eaf2; border-radius: 10px; background: #fbfcfe; font-size: 12px; color: #33465f; }
+.data-list .data-main { display: grid; gap: 3px; min-width: 0; }
+.data-list .data-main strong { font-size: 12.5px; color: #1e2e43; }
+.data-list .data-meta { color: #7b8798; font-size: 11px; direction: rtl; }
+.data-list .data-ltr { direction: ltr; unicode-bidi: embed; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
+.data-list .data-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.data-empty { justify-content: center; color: #8b97a8; }
+.data-list .button-compact { height: 30px; padding: 0 11px; font-size: 11px; }
+.queue-controls { display: flex; gap: 10px; align-items: center; }
+.queue-controls select { height: 34px; border: 1px solid #dfe6ef; border-radius: 9px; background: #fbfcfe; color: #33465f; font-size: 12px; padding: 0 9px; }
+.state-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 10.5px; font-weight: 700; background: #eef2f8; color: #4a5b72; }
+.state-chip.is-pending_review { background: #fff4e0; color: #9a6206; }
+.state-chip.is-approved { background: #e6f4ff; color: #1462a8; }
+.state-chip.is-published { background: #e5f7ec; color: #1c7a45; }
+.state-chip.is-rejected { background: #fdecec; color: #a83232; }
+.state-chip.is-publish_uncertain, .state-chip.is-publishing { background: #f3ecff; color: #6741b8; }

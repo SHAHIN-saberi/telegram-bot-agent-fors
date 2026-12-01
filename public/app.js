@@ -48,6 +48,31 @@ const errorText = new Map([
   ['REQUEST_TOO_LARGE', 'درخواست از اندازهٔ مجاز بزرگ‌تر است.'],
   ['JSON_REQUIRED', 'درخواست معتبر نیست؛ صفحه را بازخوانی کنید.'],
   ['INTERNAL_ERROR', 'خطای داخلی رخ داد. اطلاعات محرمانه در پاسخ نمایش داده نمی‌شود.'],
+  ['BOT_NOT_CONFIGURED', 'اتصال بات هنوز برقرار نیست؛ ابتدا توکن را ذخیره کنید.'],
+  ['CHAT_NOT_KNOWN', 'این چت هنوز از سمت بات دیده نشده است؛ ابتدا پیامی در چت برای بات بفرستید.'],
+  ['DESTINATION_STORAGE_UNAVAILABLE', 'ذخیرهٔ مقصد در دسترس نیست؛ کمی بعد تلاش کنید.'],
+  ['TELEGRAM_CLIENT_UNAVAILABLE', 'کلاینت تلگرام در دسترس نیست؛ اتصال بات را بررسی کنید.'],
+  ['INVALID_DESTINATION_SELECTION', 'این چت برای این نقش و محیط مجاز نیست.'],
+  ['OWNER_SESSION_CONTROL_DISABLED', 'کنترل‌رور نشست Owner پیکربندی نشده است (WORKER_CONTROL).'],
+  ['OWNER_SESSION_CONTROL_UNAVAILABLE', 'ارتباط با worker برقرار نشد؛ کمی بعد تلاش کنید.'],
+  ['OWNER_LOGIN_NOT_ACTIVE', 'ورود Owner فعال نیست؛ ابتدا کد را درخواست کنید.'],
+  ['OWNER_LOGIN_EXPIRED', 'زمان ورود Owner تمام شد؛ دوباره شروع کنید.'],
+  ['OWNER_LOGIN_STATE_INVALID', 'مرحلهٔ ورود Owner نامعتبر است؛ فرم را دوباره باز کنید.'],
+  ['OWNER_PHONE_INVALID', 'شمارهٔ تلفن با کد کشور و قالب معتبر وارد نشده است.'],
+  ['OWNER_CODE_INVALID', 'کد ورود معتبر نیست یا منقضی شده است.'],
+  ['OWNER_PASSWORD_INVALID', 'رمز دو مرحله‌ای معتبر نیست.'],
+  ['OWNER_PASSWORD_NEEDED', 'این حساب رمز دو مرحله‌ای دارد؛ آن را وارد کنید.'],
+  ['OWNER_LOGIN_FAILED', 'ورود Owner ناموفق بود؛ تلگرام پاسخ معتبری نداد.'],
+  ['MTProto_NOT_CONFIGURED', 'MTProto پیکربندی نشده است (TELEGRAM_API_ID/HASH).'],
+  ['SEND_AS_CHANNEL_REQUIRED', 'ارسال به‌عنوان کانال تأیید نشد؛ مقصد را بررسی کنید.'],
+  ['PUBLISH_BLOCKED_DESTINATION', 'مقصد انتشار فعال نیست؛ وضعیت صف را بررسی کنید.'],
+  ['PUBLISH_BLOCKED_OWNER_SESSION', 'نشست مالک برای انتشار وصل نیست.'],
+  ['PUBLISH_BLOCKED_PUBLISHER', 'منتشر MTProto در دسترس نیست.'],
+  ['PUBLISH_UNCERTAIN', 'نتیجهٔ انتشار نامطمئن است؛ وضعیت را در تلگرام بررسی کنید.'],
+  ['ADMIN_SELF_REMOVAL_FORBIDDEN', 'نمی‌توانید دسترسی خودتان را حذف کنید.'],
+  ['ADMIN_ALREADY_EXISTS', 'این مدیر قبلاً ثبت شده است.'],
+  ['INVALID_SUBMISSION_DECISION', 'درخواست تصمیم نامعتبر است؛ صفحه را بازخوانی کنید.'],
+  ['VERSION_CONFLICT', 'پرونده هم‌زمان تغییر کرده است؛ فهرست را بازخوانی کنید.'],
 ]);
 
 function messageFor(code) {
@@ -193,7 +218,11 @@ function updateEnrollmentCopy() {
 async function refreshSession() {
   const result = await api('/api/auth/session');
   renderSession(result);
-  if (result.stage === 'authenticated') await refreshBotStatus();
+  if (result.stage === 'authenticated') {
+    await refreshBotStatus();
+    // Keep the operations sections in sync after every login/step-up.
+    void refreshOperations();
+  }
   return result;
 }
 
@@ -552,13 +581,358 @@ document.getElementById('logout-button').addEventListener('click', async (event)
   }
 });
 
+/* ---------- operations: destinations, queue, admins, owner session ---------- */
+
+const STATE_LABELS = {
+  pending_review: 'در انتظار بازبینی',
+  approved: 'تأییدشده',
+  rejected: 'ردشده',
+  publishing: 'در حال انتشار',
+  published: 'منتشرشده',
+  publish_uncertain: 'انتشار نامطمئن',
+};
+const PURPOSE_LABELS = { moderation: 'بازبینی', publish: 'انتشار' };
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function listFailure(list, error) {
+  list.replaceChildren(el('li', 'data-empty', describeError(error)));
+}
+
+async function refreshDestinations() {
+  const list = document.getElementById('destinations-list');
+  try {
+    const result = await api('/api/admin/destinations');
+    const destinations = Array.isArray(result.destinations) ? result.destinations : [];
+    if (destinations.length === 0) {
+      list.replaceChildren(el('li', 'data-empty', 'مقصدی ثبت نشده است.'));
+      return;
+    }
+    list.replaceChildren(...destinations.map((destination) => {
+      const row = el('li');
+      const main = el('div', 'data-main');
+      main.append(
+        el('strong', null, `${destination.environment} · ${PURPOSE_LABELS[destination.purpose] ?? destination.purpose}`),
+        el('span', 'data-meta', `${destination.chatType ?? 'chat'} · ${destination.active ? 'فعال' : 'غیرفعال'}`),
+      );
+      const chatId = el('span', 'data-ltr', destination.chatId);
+      row.append(main, chatId);
+      return row;
+    }));
+  } catch (error) {
+    listFailure(list, error);
+  }
+}
+
+async function refreshSubmissions() {
+  const list = document.getElementById('submissions-list');
+  const filter = document.getElementById('submission-filter').value;
+  try {
+    const query = filter && filter !== 'all' ? `?state=${encodeURIComponent(filter)}&limit=50` : '?limit=50';
+    const result = await api(`/api/admin/submissions${query}`);
+    const submissions = Array.isArray(result.submissions) ? result.submissions : [];
+    if (submissions.length === 0) {
+      list.replaceChildren(el('li', 'data-empty', 'پرونده‌ای در این وضعیت نیست.'));
+      return;
+    }
+    list.replaceChildren(...submissions.map((submission) => {
+      const row = el('li');
+      const main = el('div', 'data-main');
+      const title = el('strong', null, `پرونده #${submission.publicCaseNumber ?? '—'}`);
+      main.append(title, el('span', 'data-meta',
+        `${STATE_LABELS[submission.state] ?? submission.state} · ${submission.contentKind ?? '—'} · ${new Date(submission.createdAt).toLocaleString('fa-IR')}`));
+      const actions = el('div', 'data-actions');
+      const chip = el('span', `state-chip is-${submission.state}`, STATE_LABELS[submission.state] ?? submission.state);
+      actions.append(chip);
+      if (submission.state === 'pending_review') {
+        const approve = el('button', 'button button-primary button-compact', 'تأیید');
+        approve.type = 'button';
+        approve.addEventListener('click', () => decideOnSubmission(submission, 'approve'));
+        const reject = el('button', 'button button-outline button-danger button-compact', 'رد');
+        reject.type = 'button';
+        reject.addEventListener('click', () => decideOnSubmission(submission, 'reject'));
+        actions.append(approve, reject);
+      }
+      row.append(main, actions);
+      return row;
+    }));
+  } catch (error) {
+    listFailure(list, error);
+  }
+}
+
+async function decideOnSubmission(submission, decision) {
+  const label = decision === 'approve' ? 'تأیید' : 'رد';
+  if (!window.confirm(`پرونده #${submission.publicCaseNumber ?? ''} ${label} شود؟`)) return;
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/submission-decision', {
+      method: 'POST',
+      body: {
+        submissionId: submission.id,
+        decision,
+        expectedVersion: submission.version,
+      },
+    });
+    showToast(decision === 'approve'
+      ? 'پرونده تأیید و در صف انتشار قرار گرفت.'
+      : 'پرونده رد شد.');
+    await refreshSubmissions();
+  } catch (error) {
+    showToast(describeError(error), true);
+    if (error.code === 'VERSION_CONFLICT') await refreshSubmissions();
+  }
+}
+
+async function refreshTelegramAdmins() {
+  const list = document.getElementById('telegram-admins-list');
+  try {
+    const result = await api('/api/admin/telegram-admins');
+    const admins = Array.isArray(result.admins) ? result.admins : [];
+    if (admins.length === 0) {
+      list.replaceChildren(el('li', 'data-empty', 'هنوز مدیر تلگرامی ثبت نشده است.'));
+      return;
+    }
+    list.replaceChildren(...admins.map((admin) => {
+      const row = el('li');
+      const main = el('div', 'data-main');
+      main.append(
+        el('strong', null, admin.displayName || `کاربر ${admin.telegramUserId}`),
+        el('span', 'data-meta', `شناسه: ${admin.telegramUserId} · ${admin.active ? 'فعال' : 'غیرفعال'}`),
+      );
+      const remove = el('button', 'button button-outline button-danger button-compact', 'حذف');
+      remove.type = 'button';
+      remove.addEventListener('click', async () => {
+        if (!window.confirm(`مدیر ${admin.telegramUserId} حذف شود؟`)) return;
+        try {
+          await ensureFreshStepUp();
+          await api(`/api/admin/telegram-admins/${admin.telegramUserId}`, { method: 'DELETE' });
+          showToast('مدیر حذف شد.');
+          await refreshTelegramAdmins();
+        } catch (error) {
+          showToast(describeError(error), true);
+        }
+      });
+      row.append(main, remove);
+      return row;
+    }));
+  } catch (error) {
+    listFailure(list, error);
+  }
+}
+
+function setOwnerLoginPhase(phase) {
+  document.getElementById('owner-code-form').hidden = phase !== 'code_sent';
+  document.getElementById('owner-password-form').hidden = phase !== 'password_needed';
+  document.getElementById('owner-login-form').hidden = phase === 'code_sent' || phase === 'password_needed';
+  document.getElementById('owner-cancel-login').hidden = phase === 'idle' || phase === 'expired' || phase === 'unreachable';
+  if (phase === 'code_sent') document.getElementById('owner-code').focus();
+  if (phase === 'password_needed') document.getElementById('owner-password').focus();
+}
+
+async function refreshOwnerSession() {
+  const pill = document.getElementById('owner-session-status');
+  try {
+    const result = await api('/api/admin/owner-session');
+    const session = result.ownerSession ?? {};
+    const connected = session.connected === true;
+    pill.className = `status-pill ${connected ? 'status-live' : 'status-neutral'}`;
+    pill.querySelector('span:last-child').textContent = connected ? 'متصل' : 'قطع است';
+    document.getElementById('owner-user-id').textContent = session.ownerUserId ?? '—';
+    document.getElementById('owner-connected-at').textContent = session.connectedAt
+      ? new Date(session.connectedAt).toLocaleString('fa-IR') : '—';
+    document.getElementById('owner-disconnect').hidden = !connected;
+    const hint = document.getElementById('owner-control-hint');
+    const workerLogin = session.workerLogin ?? 'unknown';
+    const hints = {
+      unreachable: 'worker در دسترس نیست؛ ورود Owner تا برقراری ارتباط غیرفعال است.',
+      unconfigured: 'MTProto پیکربندی نشده است (TELEGRAM_API_ID/HASH در محیط worker).',
+      idle: 'برای شروع، شمارهٔ مالک را وارد و کد را دریافت کنید.',
+      code_sent: 'کد ورود ارسال شد؛ منتظر ورود کد باشید.',
+      password_needed: 'رمز دو مرحله‌ای حساب را وارد کنید.',
+      expired: 'زمان ورود تمام شد؛ دوباره شروع کنید.',
+      unknown: '',
+    };
+    hint.textContent = hints[workerLogin] ?? '';
+    setOwnerLoginPhase(connected ? 'idle' : workerLogin);
+  } catch (error) {
+    pill.className = 'status-pill status-error';
+    pill.querySelector('span:last-child').textContent = 'قابل‌خواندن نیست';
+    document.getElementById('owner-control-hint').textContent = describeError(error);
+  }
+}
+
+document.getElementById('destination-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = document.getElementById('save-destination');
+  setBusy(button, true, 'در حال بررسی…');
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/destinations', {
+      method: 'POST',
+      body: {
+        environment: document.getElementById('destination-environment').value,
+        purpose: document.getElementById('destination-purpose').value,
+        chatId: document.getElementById('destination-chat-id').value.trim(),
+      },
+    });
+    document.getElementById('destination-chat-id').value = '';
+    showToast('مقصد بررسی و ذخیره شد.');
+    await refreshDestinations();
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'بررسی و ذخیرهٔ مقصد');
+  }
+});
+
+document.getElementById('telegram-admin-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = document.getElementById('save-telegram-admin');
+  setBusy(button, true, 'در حال ذخیره…');
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/telegram-admins', {
+      method: 'POST',
+      body: {
+        telegramUserId: document.getElementById('admin-telegram-user-id').value.trim(),
+        displayName: document.getElementById('admin-display-name').value.trim() || undefined,
+      },
+    });
+    document.getElementById('admin-telegram-user-id').value = '';
+    document.getElementById('admin-display-name').value = '';
+    showToast('مدیر تلگرام ثبت شد.');
+    await refreshTelegramAdmins();
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'افزودن مدیر');
+  }
+});
+
+document.getElementById('owner-login-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = document.getElementById('owner-start-login');
+  setBusy(button, true, 'در حال ارسال…');
+  try {
+    const result = await api('/api/admin/owner-session/start', {
+      method: 'POST',
+      body: { phone: document.getElementById('owner-phone').value.trim() },
+    });
+    showToast(`کد ورود ارسال شد (${result.login?.delivery === 'SentCodeTypeApp' ? 'از طریق برنامهٔ تلگرام' : 'پیامک'}).`);
+    setOwnerLoginPhase(result.login?.status ?? 'code_sent');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'ارسال کد ورود');
+  }
+});
+
+document.getElementById('owner-code-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = document.getElementById('owner-submit-code');
+  const input = document.getElementById('owner-code');
+  const code = input.value.trim();
+  setBusy(button, true, 'در حال تأیید…');
+  try {
+    const result = await api('/api/admin/owner-session/code', { method: 'POST', body: { code } });
+    input.value = '';
+    if (result.login?.status === 'connected') {
+      showToast(`نشست Owner وصل شد (شناسه ${result.login.ownerUserId}).`);
+      document.getElementById('owner-phone').value = '';
+    }
+    await refreshOwnerSession();
+  } catch (error) {
+    input.value = '';
+    if (error.code === 'OWNER_PASSWORD_NEEDED') {
+      setOwnerLoginPhase('password_needed');
+      return;
+    }
+    showToast(describeError(error), true);
+    await refreshOwnerSession();
+  } finally {
+    setBusy(button, false, 'تأیید کد');
+  }
+});
+
+document.getElementById('owner-password-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = document.getElementById('owner-submit-password');
+  const input = document.getElementById('owner-password');
+  const password = input.value;
+  setBusy(button, true, 'در حال اتصال…');
+  try {
+    const result = await api('/api/admin/owner-session/password', { method: 'POST', body: { password } });
+    input.value = '';
+    if (result.login?.status === 'connected') {
+      showToast(`نشست Owner وصل شد (شناسه ${result.login.ownerUserId}).`);
+      document.getElementById('owner-phone').value = '';
+    }
+    await refreshOwnerSession();
+  } catch (error) {
+    input.value = '';
+    showToast(describeError(error), true);
+    await refreshOwnerSession();
+  } finally {
+    setBusy(button, false, 'اتصال نشست');
+  }
+});
+
+document.getElementById('owner-cancel-login').addEventListener('click', async () => {
+  try {
+    await api('/api/admin/owner-session/cancel', { method: 'POST', body: {} });
+    showToast('ورود Owner لغو شد.');
+  } catch (error) {
+    showToast(describeError(error), true);
+  }
+  await refreshOwnerSession();
+});
+
+document.getElementById('owner-disconnect').addEventListener('click', async (event) => {
+  if (!window.confirm('نشست Owner قطع و در تلگرام ابطال شود؟ انتشار تا ورود دوباره غیرفعال می‌شود.')) return;
+  const button = event.currentTarget;
+  setBusy(button, true, 'در حال قطع…');
+  try {
+    await ensureFreshStepUp();
+    const result = await api('/api/admin/owner-session/disconnect', { method: 'POST', body: {} });
+    showToast(result.revoked ? 'نشست قطع و ابطال شد.' : 'نشست قطع شد (ابطال سمت تلگرام انجام نشد).');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'قطع و ابطال نشست');
+  }
+  await refreshOwnerSession();
+});
+
+document.getElementById('refresh-destinations').addEventListener('click', refreshDestinations);
+document.getElementById('refresh-submissions').addEventListener('click', refreshSubmissions);
+document.getElementById('refresh-admins').addEventListener('click', refreshTelegramAdmins);
+document.getElementById('submission-filter').addEventListener('change', refreshSubmissions);
+
+async function refreshOperations() {
+  await Promise.all([
+    refreshDestinations().catch(() => {}),
+    refreshSubmissions().catch(() => {}),
+    refreshTelegramAdmins().catch(() => {}),
+    refreshOwnerSession().catch(() => {}),
+  ]);
+}
+
 (async function boot() {
   setConnectionState('offline', 'در حال بررسی امن');
   try {
     const session = await api('/api/auth/session');
     renderSession(session);
     await loadBootstrapStatus();
-    if (session.stage === 'authenticated') await refreshBotStatus();
+    if (session.stage === 'authenticated') {
+      await refreshBotStatus();
+      await refreshOperations();
+    }
   } catch (error) {
     setConnectionState('error', 'سرور آماده نیست');
     showNotice(serverNotice, describeError(error), 'error');

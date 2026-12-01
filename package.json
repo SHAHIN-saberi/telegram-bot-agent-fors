@@ -10,13 +10,15 @@
   "scripts": {
     "dev": "node server.mjs",
     "start": "node server.mjs",
+    "worker": "node worker.mjs",
     "test": "node --test",
     "db:migrate": "node db/migrate.mjs"
   },
   "dependencies": {
     "@simplewebauthn/server": "13.3.3",
     "argon2": "0.45.2",
-    "pg": "8.23.1"
+    "pg": "8.23.1",
+    "telegram": "2.26.22"
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.6.1"

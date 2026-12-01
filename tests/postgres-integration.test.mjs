@@ -2,16 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { runCoreMigration, runRuntimeRoleMigration } from '../db/migrate.mjs';
+import { runCoreMigration, runFlowMigration, runRuntimeRoleMigration } from '../db/migrate.mjs';
 import { configureDestination } from '../src/services/destination-service.mjs';
 import { decideSubmissionForPanel } from '../src/services/submission-decision-service.mjs';
 import { ingestTelegramUpdate } from '../src/services/telegram-update-ingestion.mjs';
+import { processTelegramUpdate } from '../src/services/update-router.mjs';
+import { createOutboxDispatcher } from '../src/services/outbox-dispatcher.mjs';
 import { PostgresRepository } from '../src/repositories/postgres-repository.mjs';
 import { createTelegramWebhookSecret } from '../src/security/webhook-secret.mjs';
 
 const MIGRATION_URL = new URL('../db/migrations/202612010001_core.sql', import.meta.url);
 const RUNTIME_ROLE_MIGRATION_URL = new URL('../db/migrations/202612010002_runtime_role.sql', import.meta.url);
+const FLOW_MIGRATION_URL = new URL('../db/migrations/202612010003_flow.sql', import.meta.url);
 const NOW = new Date('2026-12-01T10:00:00.000Z');
+const RATE_LIMIT_SECRET = 'test_rate_limit_secret_value_1234567890';
 
 function pgCompatiblePool(db) {
   return {
@@ -60,7 +64,8 @@ test('full migration and repository contracts work against an isolated PostgreSQ
     const migrationClient = {
       query(sql, parameters = []) {
         const isMigration = sql.includes('create schema if not exists app_private;')
-          || sql.includes('create role telegram_panel_runtime login');
+          || sql.includes('create role telegram_panel_runtime login')
+          || sql.includes("values ('202612010003_flow'");
         return isMigration && parameters.length === 0 ? db.exec(sql) : db.query(sql, parameters);
       },
     };
@@ -84,6 +89,10 @@ test('full migration and repository contracts work against an isolated PostgreSQ
       code: 'MIGRATION_CHECKSUM_MISMATCH',
     });
     const runtimeRoleTemplate = await readFile(RUNTIME_ROLE_MIGRATION_URL, 'utf8');
+    const flowTemplateEarly = await readFile(FLOW_MIGRATION_URL, 'utf8');
+    await assert.rejects(runFlowMigration(migrationClient, flowTemplateEarly), {
+      code: 'MIGRATION_SEQUENCE_UNSUPPORTED',
+    });
     await assert.rejects(runRuntimeRoleMigration(migrationClient, runtimeRoleTemplate, 'short'), {
       code: 'RUNTIME_DATABASE_PASSWORD_INVALID',
     });
@@ -93,6 +102,13 @@ test('full migration and repository contracts work against an isolated PostgreSQ
       code: 'MIGRATION_CHECKSUM_MISMATCH',
     });
     assert.equal(await runCoreMigration(migrationClient, migrationTemplate), 'already_applied');
+
+    const flowTemplate = await readFile(FLOW_MIGRATION_URL, 'utf8');
+    assert.equal(await runFlowMigration(migrationClient, flowTemplate), 'applied');
+    assert.equal(await runFlowMigration(migrationClient, flowTemplate), 'already_applied');
+    await assert.rejects(runFlowMigration(migrationClient, `${flowTemplate}\n-- changed\n`), {
+      code: 'MIGRATION_CHECKSUM_MISMATCH',
+    });
 
     await db.exec('set role telegram_panel_runtime');
     const runtimeRole = await db.query(`

@@ -6,13 +6,41 @@ const DEFAULT_TIMEOUT_MS = 8_000;
 const MAX_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 1_000_000;
 
+/**
+ * Map Telegram's free-text error description onto a tiny allowlisted enum so control
+ * flow can react without ever storing or exposing raw response text (which the
+ * existing test contract forbids because descriptions may echo unexpected content).
+ */
+function classifyTelegramReason(description) {
+  if (typeof description !== 'string' || description.length > 512) return null;
+  if (description.includes('message is not modified')) return 'message_not_modified';
+  if (description.includes("message can't be edited") || description.includes('message to edit not found')) {
+    return 'message_uneditable';
+  }
+  if (description.includes("message can't be deleted") || description.includes('message to delete not found')) {
+    return 'message_delete_invalid';
+  }
+  if (description.includes('query is too old') || description.includes('query ID is invalid')) {
+    return 'query_expired';
+  }
+  if (description.includes('bot was blocked by the user') || description.includes('user is deactivated')) {
+    return 'recipient_unreachable';
+  }
+  if (description.includes('not enough rights') || description.includes('have no rights')) {
+    return 'insufficient_rights';
+  }
+  return null;
+}
+
 export class TelegramBotApiError extends Error {
-  constructor(code, { status = 503, retryAfterSeconds = null } = {}) {
+  constructor(code, { status = 503, retryAfterSeconds = null, description = null } = {}) {
     super(code);
     this.name = 'TelegramBotApiError';
     this.code = code;
     this.status = status;
     this.retryAfterSeconds = retryAfterSeconds;
+    // Allowlisted classification only; raw Telegram description text is never kept.
+    this.reason = classifyTelegramReason(description);
   }
 }
 
@@ -229,6 +257,62 @@ export class TelegramBotApi {
     if (result !== true) throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
   }
 
+  /** Copy one message server-side; no media bytes pass through this process. */
+  async copyMessage({ chatId, fromChatId, messageId: id, caption = null, disableNotification = false }) {
+    const payload = {
+      chat_id: toChatId(chatId),
+      from_chat_id: toChatId(fromChatId),
+      message_id: messageId(id),
+    };
+    if (caption !== null && caption !== undefined) payload.caption = menuText(caption);
+    if (disableNotification === true) payload.disable_notification = true;
+    const result = await this.#request('copyMessage', payload);
+    const copied = messageId(result);
+    return Object.freeze({ chatId: toChatId(chatId), messageId: String(copied) });
+  }
+
+  /**
+   * Copy an album. Telegram may omit uncopiable items from the returned id list,
+   * so callers must compare counts instead of assuming success from a 200.
+   */
+  async copyMessages({ chatId, fromChatId, messageIds, disableNotification = false }) {
+    const ids = Array.isArray(messageIds) ? messageIds : [];
+    if (ids.length < 1 || ids.length > 100) throw new ApplicationError('MESSAGE_ID_LIST_INVALID', 400);
+    const payload = {
+      chat_id: toChatId(chatId),
+      from_chat_id: toChatId(fromChatId),
+      message_ids: ids.map((id) => messageId(id)),
+    };
+    if (disableNotification === true) payload.disable_notification = true;
+    const result = await this.#request('copyMessages', payload);
+    if (!Array.isArray(result) || !Number.isSafeInteger(result.length)) {
+      throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+    }
+    return Object.freeze(result.map((id) => String(messageId(id))));
+  }
+
+  async deleteMessage({ chatId, messageId: id }) {
+    const result = await this.#request('deleteMessage', {
+      chat_id: toChatId(chatId),
+      message_id: messageId(id),
+    });
+    if (result !== true) throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+    return true;
+  }
+
+  async editMessageReplyMarkup({ chatId, messageId: id, buttons = [] }) {
+    const result = await this.#request('editMessageReplyMarkup', {
+      chat_id: toChatId(chatId),
+      message_id: messageId(id),
+      reply_markup: menuKeyboard(buttons),
+    });
+    const response = sentMessage(result, toChatId(chatId));
+    if (response.messageId !== String(messageId(id))) {
+      throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+    }
+    return response;
+  }
+
   async #request(method, payload) {
     const url = new URL(`/bot${this.#token}/${method}`, API_ORIGIN);
     const controller = new AbortController();
@@ -250,6 +334,7 @@ export class TelegramBotApi {
         throw new TelegramBotApiError(status === 429 ? 'TELEGRAM_RATE_LIMITED' : 'TELEGRAM_REQUEST_REJECTED', {
           status,
           retryAfterSeconds,
+          description: typeof body.description === 'string' ? body.description : null,
         });
       }
       return body.result;

@@ -134,6 +134,82 @@ function mapKnownChat(row) {
   });
 }
 
+function mapTelegramUser(row) {
+  if (!row) return null;
+  return Object.freeze({
+    userId: String(row.user_id),
+    publicNumber: row.public_number === null || row.public_number === undefined
+      ? null : Number(row.public_number),
+    flowState: row.flow_state,
+    menuChatId: row.menu_chat_id ?? null,
+    menuMessageId: row.menu_message_id ?? null,
+    menuPage: row.menu_page,
+    consentAt: row.consent_at ?? null,
+    username: row.username ?? null,
+    displayName: row.display_name ?? null,
+    lastSeenAt: row.last_seen_at ?? null,
+  });
+}
+
+function mapSubmissionRow(row) {
+  if (!row) return null;
+  return Object.freeze({
+    id: row.id,
+    publicCaseNumber: row.public_case_number === null || row.public_case_number === undefined
+      ? null : Number(row.public_case_number),
+    state: row.state,
+    version: Number(row.version ?? 0),
+  });
+}
+
+function mapSubmissionDetail(row) {
+  if (!row) return null;
+  return Object.freeze({
+    id: row.id,
+    publicCaseNumber: row.public_case_number === null || row.public_case_number === undefined
+      ? null : Number(row.public_case_number),
+    sourceUserId: row.source_user_id,
+    sourceChatId: row.source_chat_id,
+    sourceMessageIds: Object.freeze([...(row.source_message_ids ?? [])]),
+    stagingChatId: row.staging_chat_id,
+    stagingMessageIds: Object.freeze([...(row.staging_message_ids ?? [])]),
+    stagingCardMessageId: row.staging_card_message_id ?? null,
+    state: row.state,
+    contentKind: row.content_kind ?? null,
+    mediaGroupId: row.media_group_id ?? null,
+    decisionBy: row.decision_by ?? null,
+    decidedAt: row.decided_at ?? null,
+    version: Number(row.version ?? 0),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+}
+
+function requireIntakeKey(value) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 160) {
+    throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+  }
+  return value;
+}
+
+function requireMessageIdList(value) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 100) {
+    throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+  }
+  const normalized = value.map((id) => normalizePositiveTelegramId(id));
+  if (new Set(normalized).size !== normalized.length) {
+    throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+  }
+  return normalized;
+}
+
+function sanitizeLastError(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+  const sanitized = value.replace(/[\u0000-\u001F\u007F]/g, ' ').slice(0, 200);
+  return sanitized.length > 0 ? sanitized : null;
+}
+
 function containsSensitiveAuditKey(value, depth = 0) {
   if (depth > 8) return true;
   if (value === null || typeof value !== 'object') return false;
@@ -489,9 +565,22 @@ class PostgresTransaction {
     await this.#query('delete from app_private.auth_rate_limits where bucket_hash = $1', [bucket]);
   }
 
-  async decideSubmissionAndQueue({ submissionId, actorAdminId, decision, expectedVersion, decidedAt }) {
+  async decideSubmissionAndQueue({
+    submissionId,
+    actorAdminId = null,
+    actorTelegramUserId = null,
+    decision,
+    expectedVersion,
+    decidedAt,
+  }) {
     const id = requireAdminId(submissionId);
-    const adminId = requireAdminId(actorAdminId);
+    const adminId = actorAdminId === null || actorAdminId === undefined ? null : requireAdminId(actorAdminId);
+    const telegramActor = actorTelegramUserId === null || actorTelegramUserId === undefined
+      ? null
+      : normalizePositiveTelegramId(actorTelegramUserId);
+    if (!adminId && !telegramActor) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
     const timestamp = normalizeTimestamp(decidedAt);
     if (!['approve', 'reject'].includes(decision) || !Number.isSafeInteger(expectedVersion)
         || expectedVersion < 0 || expectedVersion >= 2147483647) {
@@ -500,11 +589,12 @@ class PostgresTransaction {
     const state = decision === 'approve' ? 'approved' : 'rejected';
     const result = await this.#query(`
       update app_private.submissions
-      set state = $2, decision_by = $3::uuid, decided_at = $4::timestamptz,
+      set state = $2, decision_by = $3::uuid, decision_by_telegram_user_id = $6::bigint,
+          decided_at = $4::timestamptz,
           updated_at = $4::timestamptz, version = version + 1
       where id = $1::uuid and state = 'pending_review' and version = $5::integer
       returning id::text, state, version
-    `, [id, state, adminId, timestamp, expectedVersion]);
+    `, [id, state, adminId, timestamp, expectedVersion, telegramActor]);
     if (result.rowCount !== 1) throw new ApplicationError('SUBMISSION_STATE_CONFLICT', 409);
     if (decision === 'approve') {
       // A duplicate key here is a conflict, not a success: roll back the decision.
@@ -518,7 +608,11 @@ class PostgresTransaction {
       action: `submission.${decision}`,
       resourceType: 'submission',
       resourceId: id,
-      metadata: { decision, version: Number(result.rows[0].version) },
+      metadata: {
+        decision,
+        version: Number(result.rows[0].version),
+        ...(telegramActor ? { actorTelegramUserId: telegramActor } : {}),
+      },
     });
     return Object.freeze({ id, state, version: Number(result.rows[0].version) });
   }
@@ -628,6 +722,728 @@ class PostgresTransaction {
 
   async getKnownChat(chatId) {
     return getKnownChatWith(this.#query.bind(this), chatId);
+  }
+
+  async upsertTelegramUserStart({ userId, username, displayName, now = new Date() }) {
+    const id = normalizePositiveTelegramId(userId);
+    const timestamp = normalizeTimestamp(now);
+    if (username !== null && username !== undefined
+        && (typeof username !== 'string' || username.length > 64)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    if (displayName !== null && displayName !== undefined
+        && (typeof displayName !== 'string' || Array.from(displayName).length > 128)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const result = await this.#query(`
+      insert into app_private.telegram_users (user_id, username, display_name, last_seen_at, updated_at)
+      values ($1::bigint, $2, $3, $4::timestamptz, $4::timestamptz)
+      on conflict (user_id) do update set
+        username = coalesce(excluded.username, app_private.telegram_users.username),
+        display_name = coalesce(excluded.display_name, app_private.telegram_users.display_name),
+        last_seen_at = excluded.last_seen_at,
+        updated_at = excluded.updated_at
+      returning user_id::text, public_number, flow_state, menu_chat_id::text, menu_message_id::text,
+        menu_page, consent_at::text, username, display_name
+    `, [id, username ?? null, displayName ?? null, timestamp]);
+    if (result.rowCount !== 1) throw storageUnavailable();
+    return mapTelegramUser(result.rows[0]);
+  }
+
+  async grantTelegramUserConsent({ userId, username, displayName, now = new Date() }) {
+    const id = normalizePositiveTelegramId(userId);
+    const timestamp = normalizeTimestamp(now);
+    const result = await this.#query(`
+      insert into app_private.telegram_users
+        (user_id, username, display_name, flow_state, consent_at, public_number, last_seen_at, updated_at)
+      values (
+        $1::bigint, $2, $3, 'active', $4::timestamptz,
+        nextval('app_private.public_number_seq'), $4::timestamptz, $4::timestamptz
+      )
+      on conflict (user_id) do update set
+        username = coalesce(excluded.username, app_private.telegram_users.username),
+        display_name = coalesce(excluded.display_name, app_private.telegram_users.display_name),
+        flow_state = case
+          when app_private.telegram_users.flow_state = 'blocked'
+          then app_private.telegram_users.flow_state else 'active' end,
+        consent_at = coalesce(app_private.telegram_users.consent_at, excluded.consent_at),
+        public_number = coalesce(app_private.telegram_users.public_number, excluded.public_number),
+        last_seen_at = excluded.last_seen_at,
+        updated_at = excluded.updated_at
+      returning user_id::text, public_number, flow_state, menu_chat_id::text, menu_message_id::text,
+        menu_page, consent_at::text, username, display_name
+    `, [id, username ?? null, displayName ?? null, timestamp]);
+    if (result.rowCount !== 1) throw storageUnavailable();
+    return mapTelegramUser(result.rows[0]);
+  }
+
+  async updateTelegramMenu({ userId, chatId, messageId, page, now = new Date() }) {
+    const id = normalizePositiveTelegramId(userId);
+    const timestamp = normalizeTimestamp(now);
+    const chat = chatId === null || chatId === undefined ? null : normalizeTelegramChatId(chatId);
+    const message = messageId === null || messageId === undefined ? null : normalizePositiveTelegramId(messageId);
+    if (page !== undefined && page !== null && !['main', 'help', 'status'].includes(page)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const result = await this.#query(`
+      update app_private.telegram_users
+      set menu_chat_id = coalesce($2::bigint, menu_chat_id),
+        menu_message_id = case when $3::bigint is null then menu_message_id else $3::bigint end,
+        menu_page = coalesce($4, menu_page),
+        updated_at = $5::timestamptz
+      where user_id = $1::bigint
+      returning user_id::text
+    `, [id, chat, message, page ?? null, timestamp]);
+    if (result.rowCount !== 1) throw new ApplicationError('USER_NOT_FOUND', 404);
+  }
+
+  async getTelegramUser(userId) {
+    const id = normalizePositiveTelegramId(userId);
+    const result = await this.#query(`
+      select user_id::text, public_number, flow_state, menu_chat_id::text, menu_message_id::text,
+        menu_page, consent_at::text, username, display_name, last_seen_at::text
+      from app_private.telegram_users where user_id = $1::bigint
+    `, [id]);
+    return mapTelegramUser(result.rows[0]);
+  }
+
+  async countUserSubmissions(userId) {
+    const id = normalizePositiveTelegramId(userId);
+    const result = await this.#query(`
+      select state, count(*)::integer as count
+      from app_private.submissions where source_user_id = $1::bigint
+      group by state
+    `, [id]);
+    return result.rows.map((row) => Object.freeze({ state: row.state, count: Number(row.count) }));
+  }
+
+  async isUserRateLimited(bucketHash, now = new Date()) {
+    const bucket = requireHash(bucketHash);
+    const timestamp = normalizeTimestamp(now);
+    const result = await this.#query(`
+      select blocked_until from app_private.user_rate_limits where bucket_hash = $1
+    `, [bucket]);
+    const blockedUntil = result.rows[0]?.blocked_until;
+    return Boolean(blockedUntil && new Date(blockedUntil).getTime() > Date.parse(timestamp));
+  }
+
+  async recordUserRateLimit({ bucketHash, limit, windowSeconds, now = new Date() }) {
+    const bucket = requireHash(bucketHash);
+    const timestamp = normalizeTimestamp(now);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000
+        || !Number.isSafeInteger(windowSeconds) || windowSeconds < 10 || windowSeconds > 86_400) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    await this.#query(`
+      insert into app_private.user_rate_limits (bucket_hash, window_started_at, attempt_count, updated_at)
+      values ($1, $2::timestamptz, 1, $2::timestamptz)
+      on conflict (bucket_hash) do update set
+        window_started_at = case
+          when app_private.user_rate_limits.window_started_at
+            <= $2::timestamptz - make_interval(secs => $4)
+          then $2::timestamptz else app_private.user_rate_limits.window_started_at end,
+        attempt_count = case
+          when app_private.user_rate_limits.window_started_at
+            <= $2::timestamptz - make_interval(secs => $4)
+          then 1 else app_private.user_rate_limits.attempt_count + 1 end,
+        blocked_until = case
+          when app_private.user_rate_limits.window_started_at
+            <= $2::timestamptz - make_interval(secs => $4)
+            then null
+          when app_private.user_rate_limits.attempt_count + 1 >= $3
+            then $2::timestamptz + make_interval(secs => $4)
+          else app_private.user_rate_limits.blocked_until end,
+        updated_at = $2::timestamptz
+    `, [bucket, timestamp, limit, windowSeconds]);
+    await this.#query(
+      'delete from app_private.user_rate_limits where updated_at < $1::timestamptz - interval \'1 day\'',
+      [timestamp],
+    );
+  }
+
+  async enqueueJob({ dedupeKey, jobType, payload, availableAt, priority = 100 }) {
+    if (typeof dedupeKey !== 'string' || dedupeKey.length < 1 || dedupeKey.length > 160) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    if (typeof jobType !== 'string' || ![
+      'moderation_copy', 'publish', 'delete', 'reconcile',
+      'intake_copy', 'moderation_card', 'card_update', 'notify',
+      'menu_send', 'menu_edit', 'callback_answer',
+    ].includes(jobType)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    if (!Number.isSafeInteger(priority) || priority < 0 || priority > 1000) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const available = availableAt === undefined || availableAt === null
+      ? new Date().toISOString() : normalizeTimestamp(availableAt);
+    let serialized;
+    try {
+      serialized = JSON.stringify(payload);
+    } catch {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    if (typeof serialized !== 'string' || Buffer.byteLength(serialized, 'utf8') > 16_384) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const result = await this.#query(`
+      insert into app_private.outbox_jobs (dedupe_key, job_type, payload, available_at, priority)
+      values ($1, $2, $3::jsonb, $4::timestamptz, $5)
+      on conflict (dedupe_key) do nothing
+      returning id
+    `, [dedupeKey, jobType, serialized, available, priority]);
+    return result.rowCount === 1;
+  }
+
+  async appendAlbumMessages({ mediaGroupId, chatId, userId, messageIds, availableAt }) {
+    if (typeof mediaGroupId !== 'string' || mediaGroupId.length < 1 || mediaGroupId.length > 64) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const chat = normalizeTelegramChatId(chatId);
+    const user = normalizePositiveTelegramId(userId);
+    if (!Array.isArray(messageIds) || messageIds.length < 1 || messageIds.length > 100) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const normalizedIds = messageIds.map((id) => normalizePositiveTelegramId(id));
+    const available = normalizeTimestamp(availableAt);
+    const baseKey = `album:${mediaGroupId}`;
+    const payload = {
+      chatId: chat,
+      userId: user,
+      messageIds: normalizedIds,
+      mediaGroupId,
+      intakeKey: baseKey,
+      kind: 'album',
+    };
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const appended = await this.#query(`
+        update app_private.outbox_jobs
+        set payload = jsonb_set(
+            payload,
+            '{messageIds}',
+            (payload -> 'messageIds')::jsonb || $2::jsonb
+          ),
+          available_at = $3::timestamptz,
+          updated_at = $3::timestamptz
+        where dedupe_key = $1 and status = 'pending'
+        returning id
+      `, [baseKey, JSON.stringify(normalizedIds), available]);
+      if (appended.rowCount === 1) return 'appended';
+
+      const existing = await this.#query(
+        'select status from app_private.outbox_jobs where dedupe_key = $1',
+        [baseKey],
+      );
+      if (existing.rowCount === 0) {
+        const queued = await this.enqueueJob({
+          dedupeKey: baseKey,
+          jobType: 'intake_copy',
+          payload,
+          availableAt: available,
+          priority: 40,
+        });
+        if (queued) return 'queued';
+        continue;
+      }
+      // The collector job was already claimed: queue this message as its own intake so
+      // nothing is silently dropped, then stop.
+      const queuedSplit = await this.enqueueJob({
+        dedupeKey: `${baseKey}:${normalizedIds[0]}`,
+        jobType: 'intake_copy',
+        payload: { ...payload, intakeKey: `${baseKey}:${normalizedIds[0]}` },
+        availableAt: available,
+        priority: 40,
+      });
+      return queuedSplit ? 'queued' : 'appended';
+    }
+    throw new ApplicationError('OUTBOX_ENQUEUE_CONFLICT', 409);
+  }
+
+  async insertSubmissionForIntake(record) {
+    const intakeKey = requireIntakeKey(record?.intakeKey);
+    const sourceUserId = normalizePositiveTelegramId(record?.sourceUserId);
+    const sourceChatId = normalizeTelegramChatId(record?.sourceChatId);
+    const stagingChatId = normalizeTelegramChatId(record?.stagingChatId);
+    const sourceMessageIds = requireMessageIdList(record?.sourceMessageIds);
+    const stagingMessageIds = requireMessageIdList(record?.stagingMessageIds);
+    if (record.contentKind !== null && record.contentKind !== undefined
+        && (typeof record.contentKind !== 'string' || record.contentKind.length > 32)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    if (record.mediaGroupId !== null && record.mediaGroupId !== undefined
+        && (typeof record.mediaGroupId !== 'string' || record.mediaGroupId.length > 64)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const inserted = await this.#query(`
+      insert into app_private.submissions
+        (intake_key, public_case_number, source_user_id, source_chat_id, source_message_ids,
+         staging_chat_id, staging_message_ids, content_kind, media_group_id, state, version)
+      values (
+        $1, nextval('app_private.public_case_number_seq'), $2::bigint, $3::bigint, $4::bigint[],
+        $5::bigint, $6::bigint[], $7, $8, 'pending_review', 0
+      )
+      on conflict (intake_key) do nothing
+      returning id::text, public_case_number, state, version
+    `, [
+      intakeKey, sourceUserId, sourceChatId, sourceMessageIds,
+      stagingChatId, stagingMessageIds, record.contentKind ?? null, record.mediaGroupId ?? null,
+    ]);
+    if (inserted.rowCount === 1) {
+      return Object.freeze({ ...mapSubmissionRow(inserted.rows[0]), created: true });
+    }
+    const existing = await this.#query(`
+      select id::text, public_case_number, state, version
+      from app_private.submissions where intake_key = $1
+    `, [intakeKey]);
+    if (existing.rowCount !== 1) throw storageUnavailable();
+    return Object.freeze({ ...mapSubmissionRow(existing.rows[0]), created: false });
+  }
+
+  async getSubmissionByIntakeKey(intakeKey) {
+    const key = requireIntakeKey(intakeKey);
+    const result = await this.#query(`
+      select id::text, public_case_number, state, version, staging_card_message_id::text,
+        staging_chat_id::text, staging_message_ids, source_user_id::text, content_kind
+      from app_private.submissions where intake_key = $1
+    `, [key]);
+    const row = result.rows[0];
+    if (!row) return null;
+    return Object.freeze({
+      id: row.id,
+      publicCaseNumber: row.public_case_number === null ? null : Number(row.public_case_number),
+      state: row.state,
+      version: Number(row.version),
+      stagingCardMessageId: row.staging_card_message_id ?? null,
+      stagingChatId: row.staging_chat_id,
+      stagingMessageIds: Object.freeze([...(row.staging_message_ids ?? [])]),
+      sourceUserId: row.source_user_id,
+      contentKind: row.content_kind ?? null,
+    });
+  }
+
+  async setSubmissionStagingCard({ submissionId, cardMessageId, now = new Date() }) {
+    const id = requireAdminId(submissionId);
+    const card = normalizePositiveTelegramId(cardMessageId);
+    const timestamp = normalizeTimestamp(now);
+    const result = await this.#query(`
+      update app_private.submissions
+      set staging_card_message_id = $2::bigint, updated_at = $3::timestamptz
+      where id = $1::uuid and staging_card_message_id is null
+      returning id::text
+    `, [id, card, timestamp]);
+    return result.rowCount === 1;
+  }
+
+  async listSubmissions({ state = null, limit = 50 } = {}) {
+    if (state !== null && !['pending_review', 'approved', 'rejected', 'publishing', 'published', 'publish_uncertain'].includes(state)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const bounded = Number.isSafeInteger(limit) ? Math.min(Math.max(limit, 1), 200) : 50;
+    const result = await this.#query(`
+      select id::text, public_case_number, source_user_id::text, source_chat_id::text,
+        source_message_ids, staging_chat_id::text, staging_message_ids, staging_card_message_id::text,
+        state, content_kind, media_group_id, decision_by::text, decided_at::text,
+        version, created_at::text, updated_at::text
+      from app_private.submissions
+      where ($1::text is null or state = $1)
+      order by created_at desc
+      limit $2
+    `, [state, bounded]);
+    return result.rows.map(mapSubmissionDetail);
+  }
+
+  async getSubmission(submissionId) {
+    const id = requireAdminId(submissionId);
+    const result = await this.#query(`
+      select id::text, public_case_number, source_user_id::text, source_chat_id::text,
+        source_message_ids, staging_chat_id::text, staging_message_ids, staging_card_message_id::text,
+        state, content_kind, media_group_id, decision_by::text, decided_at::text,
+        version, created_at::text, updated_at::text
+      from app_private.submissions where id = $1::uuid
+    `, [id]);
+    return mapSubmissionDetail(result.rows[0]);
+  }
+
+  async markSubmissionPublishing({ submissionId, now = new Date() }) {
+    const id = requireAdminId(submissionId);
+    const timestamp = normalizeTimestamp(now);
+    const result = await this.#query(`
+      update app_private.submissions
+      set state = 'publishing', updated_at = $2::timestamptz
+      where id = $1::uuid and state = 'approved'
+      returning id::text, state, version
+    `, [id, timestamp]);
+    if (result.rowCount !== 1) throw new ApplicationError('SUBMISSION_STATE_CONFLICT', 409);
+    return mapSubmissionRow(result.rows[0]);
+  }
+
+  async markSubmissionPublished({ submissionId, messageIds, sendAsPeer, now = new Date() }) {
+    const id = requireAdminId(submissionId);
+    const ids = requireMessageIdList(messageIds);
+    if (typeof sendAsPeer !== 'string' || sendAsPeer.length < 1 || sendAsPeer.length > 256) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const timestamp = normalizeTimestamp(now);
+    const result = await this.#query(`
+      update app_private.submissions
+      set state = 'published', published_message_ids = $2::bigint[],
+        publish_send_as_peer = $3, updated_at = $4::timestamptz
+      where id = $1::uuid and state in ('approved', 'publishing')
+      returning id::text, state, version
+    `, [id, ids, sendAsPeer, timestamp]);
+    if (result.rowCount !== 1) throw new ApplicationError('SUBMISSION_STATE_CONFLICT', 409);
+    return mapSubmissionRow(result.rows[0]);
+  }
+
+  async markSubmissionPublishUncertain({ submissionId, now = new Date() }) {
+    const id = requireAdminId(submissionId);
+    const timestamp = normalizeTimestamp(now);
+    const result = await this.#query(`
+      update app_private.submissions
+      set state = 'publish_uncertain', updated_at = $2::timestamptz
+      where id = $1::uuid and state in ('approved', 'publishing')
+      returning id::text, state, version
+    `, [id, timestamp]);
+    if (result.rowCount !== 1) throw new ApplicationError('SUBMISSION_STATE_CONFLICT', 409);
+    return mapSubmissionRow(result.rows[0]);
+  }
+
+  async upsertTelegramAdmin({ userId, label, addedBy, now = new Date() }) {
+    const id = normalizePositiveTelegramId(userId);
+    const actor = addedBy === null || addedBy === undefined ? null : requireAdminId(addedBy);
+    if (typeof label !== 'string' || label.length < 1 || label.length > 64) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const timestamp = normalizeTimestamp(now);
+    await this.#query(`
+      insert into app_private.telegram_admins (user_id, label, added_by, active, updated_at)
+      values ($1::bigint, $2, $3::uuid, true, $4::timestamptz)
+      on conflict (user_id) do update set
+        label = excluded.label,
+        added_by = coalesce(excluded.added_by, app_private.telegram_admins.added_by),
+        active = true,
+        updated_at = excluded.updated_at
+    `, [id, label, actor, timestamp]);
+  }
+
+  async deleteTelegramAdmin({ userId }) {
+    const id = normalizePositiveTelegramId(userId);
+    const result = await this.#query(
+      'delete from app_private.telegram_admins where user_id = $1::bigint returning user_id',
+      [id],
+    );
+    return result.rowCount === 1;
+  }
+
+  async listTelegramAdmins() {
+    const result = await this.#query(`
+      select user_id::text, label, active, updated_at::text
+      from app_private.telegram_admins where active = true
+      order by updated_at desc
+      limit 200
+    `);
+    return result.rows.map((row) => Object.freeze({
+      userId: row.user_id,
+      label: row.label,
+      active: row.active === true,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  async getTelegramAdmin(userId) {
+    const id = normalizePositiveTelegramId(userId);
+    const result = await this.#query(`
+      select user_id::text, label, active
+      from app_private.telegram_admins where user_id = $1::bigint and active = true
+    `, [id]);
+    const row = result.rows[0];
+    return row ? Object.freeze({ userId: row.user_id, label: row.label, active: true }) : null;
+  }
+
+  async listDestinationBindings() {
+    const result = await this.#query(`
+      select d.environment, d.purpose, d.chat_id::text, d.verified_at::text, d.updated_at::text,
+        c.chat_type, c.title, c.username, c.active
+      from app_private.destination_bindings d
+      join app_private.known_chats c on c.chat_id = d.chat_id
+      order by d.environment, d.purpose
+    `);
+    return result.rows.map((row) => Object.freeze({
+      environment: row.environment,
+      purpose: row.purpose,
+      chatId: row.chat_id,
+      chatType: row.chat_type,
+      title: row.title,
+      username: row.username,
+      active: row.active === true,
+      verifiedAt: row.verified_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  async listKnownChats({ activeOnly = true } = {}) {
+    const result = await this.#query(`
+      select chat_id::text, chat_type, title, username, evidence_update_types, bot_status,
+        can_post_messages, active, last_seen_at::text
+      from app_private.known_chats
+      where ($1 = false or active = true)
+      order by last_seen_at desc
+      limit 200
+    `, [activeOnly]);
+    return result.rows.map(mapKnownChat);
+  }
+
+  async getDestinationBinding({ environment, purpose }) {
+    if (!['staging', 'production'].includes(environment) || !['publish', 'moderation'].includes(purpose)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const result = await this.#query(`
+      select d.environment, d.purpose, d.chat_id::text, d.mtproto_peer_id, d.send_as_verified_at::text,
+        d.verified_at::text, c.chat_type, c.title, c.username, c.active
+      from app_private.destination_bindings d
+      join app_private.known_chats c on c.chat_id = d.chat_id
+      where d.environment = $1 and d.purpose = $2
+    `, [environment, purpose]);
+    const row = result.rows[0];
+    if (!row) return null;
+    return Object.freeze({
+      environment: row.environment,
+      purpose: row.purpose,
+      chatId: row.chat_id,
+      chatType: row.chat_type,
+      title: row.title,
+      username: row.username,
+      active: row.active === true,
+      mtprotoPeerId: row.mtproto_peer_id,
+      sendAsVerifiedAt: row.send_as_verified_at,
+      verifiedAt: row.verified_at,
+    });
+  }
+
+  async claimOutboxJob({ leaseOwner, now = new Date(), leaseMs = 30_000, excludeJobTypes = [] }) {
+    if (typeof leaseOwner !== 'string' || leaseOwner.length < 1 || leaseOwner.length > 64) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 1_000 || leaseMs > 300_000) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    if (!Array.isArray(excludeJobTypes) || excludeJobTypes.length > 16
+        || excludeJobTypes.some((type) => typeof type !== 'string' || type.length > 32)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const timestamp = normalizeTimestamp(now);
+    const result = await this.#query(`
+      with claimed as (
+        select id from app_private.outbox_jobs
+        where status = 'pending'
+          and available_at <= $1::timestamptz
+          and (locked_until is null or locked_until <= $1::timestamptz)
+          and job_type <> all($4::text[])
+        order by priority asc, available_at asc, created_at asc
+        limit 1
+        for update skip locked
+      )
+      update app_private.outbox_jobs job
+      set status = 'processing',
+        locked_until = $1::timestamptz + make_interval(secs => $2),
+        lease_owner = $3,
+        attempts = job.attempts + 1,
+        last_error = null,
+        updated_at = $1::timestamptz
+      from claimed
+      where job.id = claimed.id
+      returning job.id::text, job.dedupe_key, job.job_type, job.payload,
+        job.attempts, job.priority
+    `, [timestamp, leaseMs / 1000, leaseOwner, excludeJobTypes]);
+    const row = result.rows[0];
+    if (!row) return null;
+    return Object.freeze({
+      id: row.id,
+      dedupeKey: row.dedupe_key,
+      jobType: row.job_type,
+      payload: row.payload,
+      attempts: Number(row.attempts),
+      priority: Number(row.priority),
+    });
+  }
+
+  async completeOutboxJob({ jobId, result: jobResult = null, now = new Date() }) {
+    const id = requireAdminId(jobId);
+    const timestamp = normalizeTimestamp(now);
+    let serialized = null;
+    if (jobResult !== null && jobResult !== undefined) {
+      try {
+        serialized = JSON.stringify(jobResult);
+      } catch {
+        throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+      }
+      if (Buffer.byteLength(serialized, 'utf8') > 16_384) {
+        throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+      }
+    }
+    const updated = await this.#query(`
+      update app_private.outbox_jobs
+      set status = 'complete', result = $2::jsonb, locked_until = null, lease_owner = null,
+        last_error = null, updated_at = $3::timestamptz
+      where id = $1::uuid and status = 'processing'
+      returning id
+    `, [id, serialized, timestamp]);
+    if (updated.rowCount !== 1) throw new ApplicationError('OUTBOX_JOB_STATE_CONFLICT', 409);
+  }
+
+  async deferOutboxJob({ jobId, availableAt, lastError = null, now = new Date() }) {
+    const id = requireAdminId(jobId);
+    const available = normalizeTimestamp(availableAt);
+    const timestamp = normalizeTimestamp(now);
+    const error = sanitizeLastError(lastError);
+    const updated = await this.#query(`
+      update app_private.outbox_jobs
+      set status = 'pending', available_at = $2::timestamptz, locked_until = null,
+        lease_owner = null, last_error = $3, updated_at = $4::timestamptz
+      where id = $1::uuid and status = 'processing'
+      returning id
+    `, [id, available, error, timestamp]);
+    if (updated.rowCount !== 1) throw new ApplicationError('OUTBOX_JOB_STATE_CONFLICT', 409);
+  }
+
+  async failOutboxJob({ jobId, lastError, giveUp = false, now = new Date() }) {
+    const id = requireAdminId(jobId);
+    const timestamp = normalizeTimestamp(now);
+    const error = sanitizeLastError(lastError);
+    const updated = await this.#query(`
+      update app_private.outbox_jobs
+      set status = $2, available_at = case when $2 = 'pending'
+          then $3::timestamptz else available_at end,
+        locked_until = null, lease_owner = null, last_error = $4, updated_at = $5::timestamptz
+      where id = $1::uuid and status = 'processing'
+      returning id
+    `, [id, giveUp ? 'failed' : 'pending', timestamp, error, timestamp]);
+    if (updated.rowCount !== 1) throw new ApplicationError('OUTBOX_JOB_STATE_CONFLICT', 409);
+  }
+
+  async markOutboxUncertain({ jobId, lastError, now = new Date() }) {
+    const id = requireAdminId(jobId);
+    const timestamp = normalizeTimestamp(now);
+    const error = sanitizeLastError(lastError);
+    const updated = await this.#query(`
+      update app_private.outbox_jobs
+      set status = 'uncertain', locked_until = null, lease_owner = null,
+        last_error = $2, updated_at = $3::timestamptz
+      where id = $1::uuid and status = 'processing'
+      returning id
+    `, [id, error, timestamp]);
+    if (updated.rowCount !== 1) throw new ApplicationError('OUTBOX_JOB_STATE_CONFLICT', 409);
+  }
+
+  async getOutboxSummary() {
+    const statusRows = await this.#query(`
+      select status, count(*)::integer as count
+      from app_private.outbox_jobs group by status
+    `);
+    const blockedRows = await this.#query(`
+      select count(*)::integer as count
+      from app_private.outbox_jobs
+      where job_type = 'publish' and status = 'pending' and last_error like 'PUBLISH_BLOCKED%'
+    `);
+    const recent = await this.#query(`
+      select id::text, job_type, status, attempts, priority, last_error,
+        available_at::text, updated_at::text
+      from app_private.outbox_jobs
+      order by updated_at desc
+      limit 30
+    `);
+    const byStatus = { pending: 0, processing: 0, complete: 0, uncertain: 0, failed: 0 };
+    for (const row of statusRows.rows) {
+      if (Object.hasOwn(byStatus, row.status)) byStatus[row.status] = Number(row.count);
+    }
+    return Object.freeze({
+      byStatus,
+      blockedPublish: Number(blockedRows.rows[0]?.count ?? 0),
+      recent: recent.rows.map((row) => Object.freeze({
+        id: row.id,
+        jobType: row.job_type,
+        status: row.status,
+        attempts: Number(row.attempts),
+        priority: Number(row.priority),
+        lastError: row.last_error,
+        availableAt: row.available_at,
+        updatedAt: row.updated_at,
+      })),
+    });
+  }
+
+  async getOwnerSession() {
+    const result = await this.#query(`
+      select owner_user_id::text, status, connected_at::text, last_verified_at::text, updated_at::text,
+        (vault_secret_id is not null) as has_session
+      from app_private.owner_sessions where singleton_id = 1
+    `);
+    const row = result.rows[0];
+    if (!row) return Object.freeze({ status: 'disconnected', ownerUserId: null, hasSession: false });
+    return Object.freeze({
+      status: row.status,
+      ownerUserId: row.owner_user_id,
+      connectedAt: row.connected_at,
+      lastVerifiedAt: row.last_verified_at,
+      updatedAt: row.updated_at,
+      hasSession: row.has_session === true,
+    });
+  }
+
+  async createOwnerVaultSecret({ secret, description }) {
+    if (typeof secret !== 'string' || secret.length < 1 || secret.length > 16_384
+        || typeof description !== 'string' || description.length > 256) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const result = await this.#query(
+      'select app_private.create_owner_vault_secret($1::text, $2::text)::text as id',
+      [secret, description],
+    );
+    const id = result.rows[0]?.id;
+    if (typeof id !== 'string' || !UUID_PATTERN.test(id)) throw storageUnavailable();
+    return id;
+  }
+
+  async connectOwnerSession({ ownerUserId, vaultSecretId, connectedAt }) {
+    const userId = normalizePositiveTelegramId(ownerUserId);
+    if (typeof vaultSecretId !== 'string' || !UUID_PATTERN.test(vaultSecretId)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const timestamp = normalizeTimestamp(connectedAt);
+    await this.#query(
+      'select app_private.set_owner_session_connected($1::bigint, $2::uuid, $3::timestamptz)',
+      [userId, vaultSecretId, timestamp],
+    );
+  }
+
+  async disconnectOwnerSession({ status = 'disconnected', disconnectedAt = new Date() }) {
+    if (!['disconnected', 'revoked', 'error'].includes(status)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const timestamp = normalizeTimestamp(disconnectedAt);
+    await this.#query(
+      'select app_private.set_owner_session_disconnected($1::timestamptz, $2)',
+      [timestamp, status],
+    );
+  }
+
+  async getOwnerVaultSecret() {
+    const result = await this.#query('select app_private.get_owner_vault_secret() as decrypted_secret');
+    const secret = result.rows[0]?.decrypted_secret;
+    if (secret === undefined || secret === null) return null;
+    if (typeof secret !== 'string' || secret.length > 65_536) throw storageUnavailable();
+    return secret;
+  }
+
+  async deleteOwnerVaultSecret(secretId) {
+    if (typeof secretId !== 'string' || !UUID_PATTERN.test(secretId)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    await this.#query('select app_private.delete_owner_vault_secret($1::uuid)', [secretId]);
   }
 
   async setBotIntegration({ botUserId, botUsername, vaultSecretId, updatedBy }) {

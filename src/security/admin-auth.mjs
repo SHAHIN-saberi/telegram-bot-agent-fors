@@ -138,6 +138,27 @@ export function loadAdminAuthConfig(env = process.env) {
     throw authError('ADMIN_AUTH_CONFIGURATION_INVALID', 503);
   }
 
+  // Optional worker control relay for the MTProto Owner session. Empty string
+  // disables the feature fail-closed (503) instead of guessing a target.
+  const ownerControlUrl = env.OWNER_SESSION_CONTROL_URL ?? env.WORKER_CONTROL_URL ?? '';
+  const ownerControlSecret = env.OWNER_SESSION_CONTROL_SECRET ?? env.WORKER_CONTROL_SECRET ?? '';
+  if (ownerControlUrl !== '') {
+    let controlParsed;
+    try {
+      controlParsed = new URL(ownerControlUrl);
+    } catch {
+      throw authError('ADMIN_AUTH_CONFIGURATION_INVALID', 503);
+    }
+    if (!['http:', 'https:'].includes(controlParsed.protocol)
+        || controlParsed.username || controlParsed.password) {
+      throw authError('ADMIN_AUTH_CONFIGURATION_INVALID', 503);
+    }
+  }
+  if (ownerControlSecret !== ''
+      && (ownerControlSecret.length < 32 || ownerControlSecret.length > 256)) {
+    throw authError('ADMIN_AUTH_CONFIGURATION_INVALID', 503);
+  }
+
   return Object.freeze({
     rpId,
     origin: parsed.origin,
@@ -145,6 +166,8 @@ export function loadAdminAuthConfig(env = process.env) {
     bootstrapKey,
     rateLimitSecret,
     secureCookies: parsed.protocol === 'https:',
+    ownerControlUrl,
+    ownerControlSecret,
   });
 }
 

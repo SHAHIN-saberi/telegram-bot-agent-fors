@@ -9,7 +9,7 @@ import { TelegramBotApiError } from '../src/integrations/telegram-bot-api.mjs';
 
 const MIGRATION_URL = new URL('../db/migrations/202612010001_core.sql', import.meta.url);
 function makeActor(id) {
-  return Object.freeze({ id, role: 'superadmin', active: true, authLevel: 'full' });
+  return Object.freeze({ adminId: id, role: 'superadmin', active: true, authLevel: 'full' });
 }
 
 function pgCompatiblePool(db) {
@@ -114,6 +114,12 @@ test('Bot token validation is server-side, Vault metadata is atomic, and UI-faci
     assert.deepEqual(disconnected, { configured: false, status: 'disabled', username: null });
     assert.equal(secrets.size, 0);
     assert.equal(deleted.length, 2);
+    assert.equal(requests, 3);
+
+    await assert.rejects(service.saveToken({
+      actor: { ...actor, adminId: undefined, id: adminId },
+      token: '123456:secret-token-c',
+    }), { code: 'AUTHORIZATION_REQUIRED' });
     assert.equal(requests, 3);
 
     await assert.rejects(service.saveToken({

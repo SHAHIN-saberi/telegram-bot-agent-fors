@@ -2,7 +2,9 @@ import { ApplicationError } from '../domain/errors.mjs';
 import { TelegramBotApi, TelegramBotApiError } from '../integrations/telegram-bot-api.mjs';
 
 function adminActionAllowed(actor) {
-  return actor && actor.active === true && actor.role === 'superadmin' && actor.authLevel === 'full';
+  return actor && actor.active === true && actor.role === 'superadmin' && actor.authLevel === 'full'
+    && typeof actor.adminId === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(actor.adminId);
 }
 
 function safeTelegramError(error) {
@@ -73,10 +75,10 @@ export function createBotIntegrationService({
               botUserId: identity.id,
               botUsername: identity.username,
               vaultSecretId: newSecretId,
-              updatedBy: actor.id,
+              updatedBy: actor.adminId,
             });
             await transaction.appendAudit({
-              actorAdminId: actor.id,
+              actorAdminId: actor.adminId,
               action: 'bot_token.configure',
               resourceType: 'bot_integration',
               resourceId: identity.id,
@@ -111,9 +113,9 @@ export function createBotIntegrationService({
       await repository.transaction(async (transaction) => {
         await transaction.acquireBotIntegrationLock();
         previous = await transaction.getBotIntegration();
-        await transaction.disableBotIntegration({ updatedBy: actor.id });
+        await transaction.disableBotIntegration({ updatedBy: actor.adminId });
         await transaction.appendAudit({
-          actorAdminId: actor.id,
+          actorAdminId: actor.adminId,
           action: 'bot_token.disconnect',
           resourceType: 'bot_integration',
           resourceId: previous?.botUserId ?? null,

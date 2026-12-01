@@ -57,3 +57,9 @@ test('nested passkey endpoints are explicit Vercel functions using the shared ha
     }
   }
 });
+
+test('nested bot disconnect route uses the same authenticated admin handler', async () => {
+  const endpoint = await import('../api/admin/bot-token/disconnect.mjs');
+  assert.equal(endpoint.default, adminApi);
+  assert.equal(endpoint.config.api.bodyParser, false);
+});

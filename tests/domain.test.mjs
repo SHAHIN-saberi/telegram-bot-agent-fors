@@ -1,0 +1,199 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ApplicationError } from '../src/domain/errors.mjs';
+import { extractKnownChatFromUpdate, normalizeTelegramChatId, normalizeTelegramId, withRequiredDiscoveryUpdates } from '../src/domain/telegram-updates.mjs';
+import { validateDestinationSelection } from '../src/domain/destination-policy.mjs';
+import { decideSubmission } from '../src/domain/moderation.mjs';
+import { buildPublishCommand } from '../src/domain/publish-policy.mjs';
+
+const NOW = Date.parse('2026-12-01T12:00:00.000Z');
+const actor = Object.freeze({
+  id: 'admin-1',
+  role: 'superadmin',
+  active: true,
+  stepUpVerifiedAt: new Date(NOW - 60_000).toISOString(),
+});
+
+function assertAppError(fn, code) {
+  assert.throws(fn, (error) => error instanceof ApplicationError && error.code === code);
+}
+
+test('known-chat discovery accepts channel_post and keeps chat IDs exact strings', () => {
+  const known = extractKnownChatFromUpdate({
+    update_id: 912,
+    channel_post: {
+      chat: { id: -1001234567890, type: 'channel', title: 'گفت‌وگوی آزمایشی', username: 'demo_channel' },
+    },
+  });
+
+  assert.deepEqual(known, {
+    chatId: '-1001234567890',
+    chatType: 'channel',
+    title: 'گفت‌وگوی آزمایشی',
+    username: 'demo_channel',
+    evidence: 'channel_post',
+    botMembership: null,
+    updateId: '912',
+  });
+});
+
+test('my_chat_member records bot membership but chat_member does not assume it', () => {
+  const botChange = extractKnownChatFromUpdate({
+    update_id: 4,
+    my_chat_member: {
+      chat: { id: -10022, type: 'supergroup', title: 'Moderation' },
+      new_chat_member: { status: 'administrator', can_send_messages: true },
+    },
+  });
+  assert.equal(botChange.botMembership.status, 'administrator');
+  assert.equal(botChange.botMembership.isMember, true);
+
+  const otherMemberChange = extractKnownChatFromUpdate({
+    update_id: 5,
+    chat_member: {
+      chat: { id: -10022, type: 'supergroup', title: 'Moderation' },
+      new_chat_member: { status: 'left' },
+    },
+  });
+  assert.equal(otherMemberChange.botMembership, null);
+});
+
+test('unknown update types and private chats do not become destination choices', () => {
+  assert.equal(extractKnownChatFromUpdate({ update_id: 1, message: { chat: { id: 22, type: 'private' } } }), null);
+  assert.equal(extractKnownChatFromUpdate({ update_id: 2, poll: { id: 'poll-1' } }), null);
+});
+
+test('Telegram IDs reject unsafe numbers and non-canonical strings', () => {
+  assert.equal(normalizeTelegramId('-100123'), '-100123');
+  assertAppError(() => normalizeTelegramId(Number.MAX_SAFE_INTEGER + 1), 'INVALID_TELEGRAM_UPDATE');
+  assertAppError(() => normalizeTelegramId('01'), 'INVALID_TELEGRAM_UPDATE');
+  assertAppError(() => normalizeTelegramId('-0'), 'INVALID_TELEGRAM_UPDATE');
+  assert.equal(normalizeTelegramChatId(-10012), '-10012');
+  assertAppError(() => normalizeTelegramChatId('0'), 'INVALID_TELEGRAM_UPDATE');
+});
+
+test('allowed update configuration always includes the required discovery update types', () => {
+  assert.deepEqual(
+    withRequiredDiscoveryUpdates(['message', 'channel_post', 'message']),
+    ['message', 'channel_post', 'my_chat_member', 'chat_member'],
+  );
+});
+
+test('destination selection requires a known chat, recent step-up and verified bot rights', () => {
+  const result = validateDestinationSelection({
+    actor,
+    environment: 'staging',
+    purpose: 'publish',
+    chatId: '-100123',
+    knownChat: { chatId: '-100123', chatType: 'channel', active: true, evidence: 'channel_post' },
+    verifiedChat: { id: -100123, type: 'channel' },
+    botMember: { userId: '12345', status: 'administrator', can_post_messages: true },
+    expectedBotUserId: '12345',
+    verifiedAt: new Date(NOW - 1_000).toISOString(),
+    now: NOW,
+  });
+  assert.deepEqual(result, {
+    environment: 'staging',
+    purpose: 'publish',
+    chatId: '-100123',
+    chatType: 'channel',
+    verifiedAt: new Date(NOW).toISOString(),
+    changedBy: 'admin-1',
+  });
+});
+
+test('destination selection rejects unknown chats, stale step-up and missing channel rights', () => {
+  const base = {
+    actor,
+    environment: 'staging',
+    purpose: 'publish',
+    chatId: '-100123',
+    knownChat: { chatId: '-100123', chatType: 'channel', active: true, evidence: 'channel_post' },
+    verifiedChat: { id: '-100123', type: 'channel' },
+    botMember: { userId: '12345', status: 'administrator', can_post_messages: true },
+    expectedBotUserId: '12345',
+    verifiedAt: new Date(NOW - 1_000).toISOString(),
+    now: NOW,
+  };
+  assertAppError(() => validateDestinationSelection({ ...base, knownChat: null }), 'CHAT_NOT_KNOWN');
+  assertAppError(() => validateDestinationSelection({
+    ...base,
+    actor: { ...actor, stepUpVerifiedAt: new Date(NOW - 6 * 60_000).toISOString() },
+  }), 'STEP_UP_REQUIRED');
+  assertAppError(() => validateDestinationSelection({
+    ...base,
+    botMember: { userId: '12345', status: 'administrator', can_post_messages: false },
+  }), 'BOT_CANNOT_POST');
+  assertAppError(() => validateDestinationSelection({
+    ...base,
+    verifiedAt: new Date(NOW - 61_000).toISOString(),
+  }), 'CHAT_VERIFICATION_STALE');
+  assertAppError(() => validateDestinationSelection({
+    ...base,
+    botMember: { userId: '99999', status: 'administrator', can_post_messages: true },
+  }), 'CHAT_VERIFICATION_FAILED');
+  assertAppError(() => validateDestinationSelection({
+    ...base,
+    knownChat: { chatId: '-100123', chatType: 'channel' },
+  }), 'CHAT_NOT_KNOWN');
+  assertAppError(() => validateDestinationSelection({
+    ...base,
+    purpose: 'moderation',
+    knownChat: { chatId: '-100123', chatType: 'channel', active: true, evidence: 'channel_post' },
+  }), 'MODERATION_GROUP_REQUIRED');
+});
+
+test('moderation approval is immutable and increments the compare-and-swap version', () => {
+  const pending = Object.freeze({ id: 'case-1', state: 'pending_review', version: 7, sourceMessageIds: ['81'] });
+  const approved = decideSubmission(pending, { decision: 'approve', actor: { id: 'admin-1', role: 'moderator', active: true }, now: NOW });
+
+  assert.equal(approved.state, 'approved');
+  assert.equal(approved.version, 8);
+  assert.equal(approved.decidedBy, 'admin-1');
+  assert.equal(pending.state, 'pending_review');
+  assert.equal(pending.version, 7);
+});
+
+test('moderation rejects replayed decisions and unauthorized actors', () => {
+  assertAppError(() => decideSubmission({ state: 'approved' }, {
+    decision: 'reject', actor: { id: 'admin-1', role: 'admin', active: true },
+  }), 'SUBMISSION_NOT_PENDING');
+  assertAppError(() => decideSubmission({ state: 'pending_review' }, {
+    decision: 'approve', actor: { id: 'user-1', role: 'user', active: true },
+  }), 'MODERATOR_FORBIDDEN');
+});
+
+test('publish command requires explicit channel identity and a matching Owner session', () => {
+  const command = buildPublishCommand({
+    submission: { id: 'case-1', state: 'approved', sourceChatId: '-100900', sourceMessageIds: ['51', '52'] },
+    destination: { purpose: 'publish', chatType: 'channel', chatId: '-100123', mtprotoPeerId: 'channel-peer-123', environment: 'staging' },
+    ownerSession: { status: 'connected', ownerUserId: '555001' },
+    expectedOwnerUserId: '555001',
+    sendAs: { verified: true, mode: 'channel', peerId: 'channel-peer-123', verifiedAt: new Date(NOW - 1_000).toISOString() },
+    now: NOW,
+  });
+  assert.deepEqual(command, {
+    submissionId: 'case-1',
+    sourceChatId: '-100900',
+    sourceMessageIds: ['51', '52'],
+    destinationChatId: '-100123',
+    sendAsMode: 'channel',
+    sendAsPeerId: 'channel-peer-123',
+    environment: 'staging',
+  });
+});
+
+test('publish command never falls back to the Owner profile or accepts an uncertain identity', () => {
+  const input = {
+    submission: { id: 'case-1', state: 'approved', sourceChatId: '-100900', sourceMessageIds: ['51'] },
+    destination: { purpose: 'publish', chatType: 'channel', chatId: '-100123', mtprotoPeerId: 'channel-peer-123', environment: 'staging' },
+    ownerSession: { status: 'connected', ownerUserId: '555001' },
+    expectedOwnerUserId: '555001',
+    sendAs: { verified: true, mode: 'channel', peerId: 'channel-peer-123', verifiedAt: new Date(NOW - 1_000).toISOString() },
+    now: NOW,
+  };
+  assertAppError(() => buildPublishCommand({ ...input, sendAs: { verified: false, mode: 'channel', peerId: 'channel-peer-123' } }), 'SEND_AS_CHANNEL_REQUIRED');
+  assertAppError(() => buildPublishCommand({ ...input, sendAs: { verified: true, mode: 'owner', peerId: 'owner-peer' } }), 'SEND_AS_CHANNEL_REQUIRED');
+  assertAppError(() => buildPublishCommand({ ...input, ownerSession: { status: 'connected', ownerUserId: '555002' } }), 'OWNER_ID_MISMATCH');
+  assertAppError(() => buildPublishCommand({ ...input, submission: { ...input.submission, sourceMessageIds: [] } }), 'INVALID_SOURCE_MESSAGES');
+});

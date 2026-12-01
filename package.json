@@ -1,0 +1,24 @@
+{
+  "name": "telegram-bot-panel",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Private Telegram operations panel with Argon2id/WebAuthn admin access, Vault-backed Bot API settings, and a fail-closed PostgreSQL/webhook core.",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "test": "node --test",
+    "db:migrate": "node db/migrate.mjs"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "13.3.3",
+    "argon2": "0.45.2",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.1"
+  }
+}

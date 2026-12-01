@@ -1,0 +1,46 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import adminAuth, { config as authConfig } from '../api/auth/[...path].mjs';
+import adminApi, { config as adminConfig } from '../api/admin/[...path].mjs';
+
+test('Vercel deployment pins Frankfurt and packages the Supabase TLS root CA with every function', async () => {
+  const config = JSON.parse(await readFile(new URL('../vercel.json', import.meta.url), 'utf8'));
+  assert.deepEqual(config.regions, ['fra1']);
+  assert.equal(config.functions['api/**/*.mjs'].includeFiles, 'db/supabase-prod-ca-2021.crt');
+});
+
+test('Vercel admin functions disable automatic JSON body parsing and fail closed without runtime secrets', async () => {
+  assert.equal(authConfig.api.bodyParser, false);
+  assert.equal(adminConfig.api.bodyParser, false);
+  const names = ['PANEL_BASE_URL', 'WEBAUTHN_RP_ID', 'PANEL_BOOTSTRAP_KEY', 'AUTH_RATE_LIMIT_SECRET', 'DATABASE_URL'];
+  const previous = new Map(names.map((name) => [name, process.env[name]]));
+  for (const name of names) delete process.env[name];
+
+  async function invoke(fn, url) {
+    const result = {};
+    const req = { method: 'GET', url, headers: {}, resume() {} };
+    const res = {
+      headersSent: false,
+      writeHead(status, headers) { result.status = status; result.headers = headers; },
+      end(body) { result.body = body; },
+    };
+    await fn(req, res);
+    return result;
+  }
+
+  try {
+    const authResponse = await invoke(adminAuth, '/api/auth/session');
+    assert.equal(authResponse.status, 503);
+    assert.deepEqual(JSON.parse(authResponse.body), { error: 'ADMIN_AUTH_UNAVAILABLE' });
+    const adminResponse = await invoke(adminApi, '/api/admin/bot-token');
+    assert.equal(adminResponse.status, 503);
+    assert.deepEqual(JSON.parse(adminResponse.body), { error: 'ADMIN_API_UNAVAILABLE' });
+    assert.doesNotMatch(authResponse.body + adminResponse.body, /DATABASE_URL|secret|token/i);
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});

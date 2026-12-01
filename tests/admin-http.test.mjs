@@ -115,3 +115,264 @@ test('admin bot-token routes enforce session, CSRF and step-up and never return 
   const getDecision = await invoke('GET', '/api/admin/submission-decision', { headers: { cookie } });
   assert.equal(getDecision.status, 405);
 });
+
+test('webhook activation routes gate on session/CSRF/step-up and call Telegram with the server secret', async () => {
+  const secrets = createSessionSecrets();
+  const sessionHash = hashSessionToken(secrets.sessionToken);
+  const csrfHash = hashCsrfToken(secrets.csrfToken);
+  const session = {
+    adminId: '20000000-0000-4000-8000-000000000003',
+    username: 'operator',
+    role: 'superadmin',
+    active: true,
+    authLevel: 'full',
+    stepUpVerifiedAt: new Date().toISOString(),
+    mustRotateCredentials: false,
+    csrfTokenHash: csrfHash,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const audits = [];
+  const repository = {
+    async getAdminSession(receivedHash) {
+      return receivedHash.equals(sessionHash) ? session : null;
+    },
+    async getActiveBotToken() {
+      return '123456:active-bot-token';
+    },
+    async appendAudit(event) {
+      audits.push(event);
+    },
+    async transaction() {
+      throw new Error('webhook routes must not open a transaction');
+    },
+  };
+  const authService = {
+    async requireFullSession() {
+      return { sessionTokenHash: sessionHash, session };
+    },
+    async requireFreshStepUp() {
+      return true;
+    },
+  };
+  const botIntegrationService = {
+    async getStatus() {
+      return { configured: true, status: 'active', username: 'sample_bot' };
+    },
+  };
+  const telegramCalls = [];
+  const telegramFactory = (token) => ({
+    async setWebhook(input) {
+      telegramCalls.push({ method: 'setWebhook', token, input });
+      return true;
+    },
+    async deleteWebhook(input) {
+      telegramCalls.push({ method: 'deleteWebhook', token, input });
+      return true;
+    },
+  });
+  const env = { TELEGRAM_WEBHOOK_SECRET: 'whsec_test_secret_value', TELEGRAM_WEBHOOK_ENABLED: '1' };
+  const handler = createAdminHandler({
+    authService, botIntegrationService, repository, config: CONFIG, telegramFactory, env,
+  });
+
+  async function invoke(method, url, { headers = {}, body } = {}) {
+    const result = {};
+    const req = { method, url, headers, body, resume() {} };
+    const res = {
+      writeHead(status, responseHeaders) { result.status = status; result.headers = responseHeaders; },
+      end(content) { result.body = content; },
+    };
+    await handler(req, res);
+    result.json = JSON.parse(result.body);
+    return result;
+  }
+
+  const cookie = `__Host-panel_session=${secrets.sessionToken}; __Host-panel_csrf=${secrets.csrfToken}`;
+  const authHeaders = {
+    origin: ORIGIN, cookie, 'content-type': 'application/json', 'x-csrf-token': secrets.csrfToken,
+  };
+
+  const status = await invoke('GET', '/api/admin/webhook', { headers: { cookie } });
+  assert.equal(status.status, 200);
+  assert.equal(status.json.webhook.enabled, true);
+  assert.equal(status.json.webhook.secretConfigured, true);
+  assert.equal(status.json.webhook.url, `${ORIGIN}/webhooks/telegram`);
+
+  const rejected = await invoke('POST', '/api/admin/webhook/enable', {
+    headers: { origin: ORIGIN, cookie, 'content-type': 'application/json' },
+  });
+  assert.equal(rejected.status, 403);
+  assert.equal(telegramCalls.length, 0, 'no Telegram call without CSRF');
+
+  const enabled = await invoke('POST', '/api/admin/webhook/enable', {
+    headers: authHeaders, body: {},
+  });
+  assert.equal(enabled.status, 200);
+  assert.equal(enabled.json.webhook.enabled, true);
+  assert.equal(telegramCalls[0].method, 'setWebhook');
+  assert.equal(telegramCalls[0].token, '123456:active-bot-token');
+  assert.equal(telegramCalls[0].input.url, `${ORIGIN}/webhooks/telegram`);
+  assert.equal(telegramCalls[0].input.secretToken, env.TELEGRAM_WEBHOOK_SECRET);
+  assert.deepEqual(telegramCalls[0].input.allowedUpdates, ['message', 'channel_post', 'callback_query']);
+  assert.equal(audits[0].action, 'webhook.enable');
+
+  const disabled = await invoke('POST', '/api/admin/webhook/disable', {
+    headers: authHeaders, body: {},
+  });
+  assert.equal(disabled.status, 200);
+  assert.equal(telegramCalls[1].method, 'deleteWebhook');
+  assert.equal(audits[1].action, 'webhook.disable');
+
+  const wrongMethod = await invoke('GET', '/api/admin/webhook/enable', { headers: { cookie } });
+  assert.equal(wrongMethod.status, 405);
+
+  // Fail closed when the environment secret is missing.
+  const noSecretHandler = createAdminHandler({
+    authService,
+    botIntegrationService,
+    repository,
+    config: CONFIG,
+    telegramFactory,
+    env: {},
+  });
+  const missingSecret = await (async () => {
+    const result = {};
+    const req = {
+      method: 'POST',
+      url: '/api/admin/webhook/enable',
+      headers: authHeaders,
+      body: {},
+      resume() {},
+    };
+    const res = {
+      writeHead(status, responseHeaders) { result.status = status; result.headers = responseHeaders; },
+      end(content) { result.body = content; },
+    };
+    await noSecretHandler(req, res);
+    result.json = JSON.parse(result.body);
+    return result;
+  })();
+  assert.equal(missingSecret.status, 503);
+  assert.deepEqual(missingSecret.json, { error: 'WEBHOOK_SECRET_MISSING' });
+});
+
+test('QR owner-login routes seal state in a cookie and never expose the session', async () => {
+  const secrets = createSessionSecrets();
+  const sessionHash = hashSessionToken(secrets.sessionToken);
+  const csrfHash = hashCsrfToken(secrets.csrfToken);
+  const session = {
+    adminId: '20000000-0000-4000-8000-000000000004',
+    username: 'operator',
+    role: 'superadmin',
+    active: true,
+    authLevel: 'full',
+    stepUpVerifiedAt: new Date().toISOString(),
+    mustRotateCredentials: false,
+    csrfTokenHash: csrfHash,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const repository = {
+    async getAdminSession(receivedHash) {
+      return receivedHash.equals(sessionHash) ? session : null;
+    },
+    async transaction() {
+      throw new Error('injected owner service must own all transactions');
+    },
+  };
+  const authService = {
+    async requireFullSession() {
+      return { sessionTokenHash: sessionHash, session };
+    },
+    async requireFreshStepUp() {
+      return true;
+    },
+  };
+  const botIntegrationService = {
+    async getStatus() {
+      return { configured: true, status: 'active', username: 'sample_bot' };
+    },
+  };
+  const qrState = {
+    phase: 'qr',
+    token: 'qr-token-value',
+    expiresAt: Date.now() + 30_000,
+    sessionString: 'unauthorized-auth-session-sentinel',
+  };
+  let startCalls = 0;
+  let pollCalls = 0;
+  const ownerSessionService = {
+    async status() {
+      return { status: 'disconnected', connected: false, ownerUserId: null, connectedAt: null, loginConfigured: true };
+    },
+    async startQrLogin() {
+      startCalls += 1;
+      return { status: 'qr', state: qrState };
+    },
+    async pollQrLogin(state) {
+      pollCalls += 1;
+      assert.equal(state.sessionString, qrState.sessionString, 'poll must round-trip the sealed state');
+      return { status: 'connected', ownerUserId: '777001' };
+    },
+    async revokeAndDisconnect() {
+      return { status: 'disconnected', revoked: false };
+    },
+  };
+  const handler = createAdminHandler({
+    authService,
+    botIntegrationService,
+    repository,
+    config: { ...CONFIG, rateLimitSecret: 'r'.repeat(48) },
+    ownerSessionService,
+    env: {},
+  });
+
+  async function invoke(method, url, { headers = {}, body } = {}) {
+    const result = {};
+    const req = { method, url, headers, body, resume() {} };
+    const res = {
+      writeHead(status, responseHeaders) { result.status = status; result.headers = responseHeaders; },
+      end(content) { result.body = content; },
+    };
+    await handler(req, res);
+    result.json = JSON.parse(result.body);
+    return result;
+  }
+
+  const cookie = `__Host-panel_session=${secrets.sessionToken}; __Host-panel_csrf=${secrets.csrfToken}`;
+  const authHeaders = {
+    origin: ORIGIN, cookie, 'content-type': 'application/json', 'x-csrf-token': secrets.csrfToken,
+  };
+
+  const started = await invoke('POST', '/api/admin/owner-session/qr/start', {
+    headers: authHeaders, body: {},
+  });
+  assert.equal(started.status, 200);
+  assert.equal(startCalls, 1);
+  assert.equal(started.json.login.status, 'qr');
+  assert.match(started.json.login.qrDataUrl, /^data:image\/png;base64,/);
+  const sealed = started.headers['set-cookie'];
+  assert.match(sealed, /owner_login_state=/);
+  assert.match(sealed, /HttpOnly/);
+  assert.match(sealed, /SameSite=Strict/);
+  assert.doesNotMatch(started.body, /unauthorized-auth-session-sentinel/, 'state must never appear in the body');
+  assert.doesNotMatch(started.body, /qr-token-value/, 'qr token payload must not leak as plain text');
+
+  const noCookie = await invoke('POST', '/api/admin/owner-session/qr/poll', {
+    headers: authHeaders, body: {},
+  });
+  assert.equal(noCookie.status, 409);
+  assert.deepEqual(noCookie.json, { error: 'OWNER_LOGIN_EXPIRED' });
+  assert.equal(pollCalls, 0);
+
+  const loginCookie = sealed.split(';')[0];
+  const polled = await invoke('POST', '/api/admin/owner-session/qr/poll', {
+    headers: { ...authHeaders, cookie: `${cookie}; ${loginCookie}` },
+    body: {},
+  });
+  assert.equal(polled.status, 200);
+  assert.equal(pollCalls, 1);
+  assert.equal(polled.json.login.status, 'connected');
+  assert.equal(polled.json.login.ownerUserId, '777001');
+  assert.match(polled.headers['set-cookie'], /Max-Age=0/, 'connected must clear the sealed cookie');
+  assert.doesNotMatch(polled.body, /unauthorized-auth-session-sentinel/);
+});

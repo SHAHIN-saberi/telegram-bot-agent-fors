@@ -4,9 +4,16 @@
   "regions": ["fra1"],
   "functions": {
     "api/**/*.mjs": {
-      "includeFiles": "db/supabase-prod-ca-2021.crt"
+      "includeFiles": "db/supabase-prod-ca-2021.crt",
+      "maxDuration": 60
     }
   },
+  "crons": [
+    {
+      "path": "/api/cron/drain",
+      "schedule": "0 3 * * *"
+    }
+  ],
   "rewrites": [
     {
       "source": "/webhooks/telegram",

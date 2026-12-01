@@ -1,10 +1,9 @@
 # تحویل جامع پروژهٔ بات و پنل تلگرام
 
-**تاریخ ثبت:** ۱ دسامبر ۲۰۲۶ (UTC)
+**تاریخ ثبت:** ۱ دسامبر ۲۰۲۶ (UTC) — به‌روزرسانی همان روز
 **مخزن:** `SHAHIN-saberi/telegram-bot-agent-fors`، خصوصی
-**شاخهٔ کار این جلسه:** `arena/a0c0518e-telegram-bot-agent-fors`، منشعب از `c9366b6c3c745a80f72095360c561d680d4e7481`
-**آخرین commit کد هنگام تهیهٔ این سند:** `af001f53deb58ae1c05bac6868de9e13b6163600`
-**وضعیت کلی:** پنل اولیه مستقر شده، اما بات کامل، سلف و مسیر end-to-end هنوز عملیاتی نیستند. این سند کلید یا مقدار محرمانه ندارد.
+**شاخهٔ کار این جلسه:** `arena/581b7aa4-telegram-bot-agent-fors`، منشعب از `75587e168b8d41f8a7ccb33812839810f7e7c2f0`
+**وضعیت کلی:** مسیر کامل کد (webhook→router→intake→تصمیم→outbox→dispatcher→worker/cron→MTProto publish) پیاده‌سازی و با ۷۳ تست محلی پوشش داده شده است؛ هنوز روی محیط واقعی (Supabase زنده، Vercel، Telegram) اعمال/آزمایش نشده و ادعای آمادگی production ندارد. این سند کلید یا مقدار محرمانه ندارد.
 
 > این فایل نقطهٔ شروع Agent بعدی است. سندهای زیر `docs/original-handoff/` نسخه‌های تاریخیِ دست‌نخوردهٔ ورک‌اسپیس قبلی هستند، نه گزارش وضعیت امروز. بخشی از README و `docs/implementation-status-fa.md` هم قدیمی است و می‌گوید deploy یا bootstrap انجام نشده؛ در تعارض تاریخی، مشاهدات تاریخ‌دار این سند را ببینید و وضعیت زنده را دوباره بررسی کنید. هیچ ادعایی مبنی بر آمادگی production نکنید.
 
@@ -38,15 +37,14 @@
 |---|---|
 | پنل، ورود و Passkey | کاربر توانست bootstrap/ورود را تا پنل authenticated طی کند؛ تصویر پنل با session کامل نشان داده شد. تعداد Passkeyهای واقعاً ثبت‌شده و تست مستقل recovery به‌طور جداگانه تأیید نشده است. |
 | اتصال BotFather | خطای `INVALID_STORAGE_INPUT` مشاهده شد؛ mismatch استفاده از `actor.id` در برابر `session.adminId` در سرویس token اصلاح شد (`46ddf18`). سپس تصویر کاربر پنل را با `@crush_sh_bot` و وضعیت متصل/تأییدشده نشان داد. این شاهد اتصال token است، نه اجرای کامل بات. |
-| `/start` | در تصویر کاربر پیام `/start` بدون پاسخ دیده شد. webhook فعلی فقط metadata/dedupe را ثبت می‌کند؛ منو/پاسخ به آن متصل نیست. بنابراین این علامت به‌تنهایی اثبات یک علت واحد نیست، اما محصول کنونی مسیر پاسخ کامل ندارد. |
-| webhook | پیش‌فرض خاموش (`TELEGRAM_WEBHOOK_ENABLED`)، secret header، body bound، metadata و dedupe موجود است؛ registration زنده و پردازش کامل update/response تأیید نشده و نباید فرض شود. |
-| moderation | مدل انتقال، API تصمیم ادمین، transaction تصمیم + audit + publish outbox محلی وجود دارد. ایجاد کامل submission، کارت گروه، callback و مصرف outbox وجود ندارد. API تصمیم فقط برای session کامل superadmin در handler فعلی است، با CSRF، origin و step-up؛ عدم اتصال UI/گروه را پنهان نکنید. |
-| منوی بات | `sendMenu`, `editMenu`, `answerCallback` به کلاینت اضافه و با stub تست شده‌اند؛ به webhook، ذخیرهٔ state، dispatcher یا Telegram زنده متصل نیستند. |
-| مقصدها | سرویس و repository اولیه وجود دارند؛ شناسهٔ session و full auth در سرویس اصلاح شده است. UI/dropdown و routeهای کامل پیکربندی مقصد هنوز عملیاتی نیستند. |
-| Owner MTProto | ورود، worker، رمزگذاری session، relay امن، تست send-as و revoke پیاده‌سازی/آزمایش زنده نشده‌اند. |
-| صف و انتشار | جدول `outbox_jobs` و ثبت intent وجود دارد؛ PGMQ/consumer، پایش و انتشار MTProto عملیاتی نیستند. |
-| deletion / album / retention | مسیرهای کامل، POC، policy و آزمایش نهایی باقی‌اند. |
-| staging / rollout | محیط و مقصدهای جداگانه، تست E2E، media matrix، پشتیبان/بازیابی و بررسی امنیتی مستقل هنوز تأیید نشده‌اند. |
+| `/start` و منوی بات | مسیر کامل کد وجود دارد: webhook → `processTelegramUpdate` (consent/menu/callback) → dispatcher (`sendMenu`/`editMenu`/`answerCallback`) با تست E2E روی PGlite. زندهٔ Telegram آزمایش نشده و `TELEGRAM_WEBHOOK_ENABLED` پیش‌فرض خاموش است. |
+| webhook | `router` + `afterIngest` (drain داخلی بدون publish) سیم‌کشی شده؛ `TELEGRAM_WEBHOOK_ENABLED=1`، `TELEGRAM_WEBHOOK_SECRET` و `CRON_SECRET` ساخته و در Vercel (production) ثبت شدند. اکنون **دکمهٔ فعال/غیرفعال‌سازی Webhook** در کارت بات هست: `POST /api/admin/webhook/enable` با `setWebhook` (url=`PANEL_BASE_URL/webhooks/telegram`، secret از env، `allowed_updates`، `drop_pending_updates`) و `disable` با `deleteWebhook`، هر دو با session+CSRF+step-up و audit. registration زنده و پردازش update واقعی تأیید نشده (کلیک دکمه توسط مالک = گیت). |
+| moderation / intake | مدل انتقال، API تصمیم ادمین، transaction تصمیم + audit + publish outbox + dispatcher و route تصمیم با CSRF/origin/step-up کامل است. `tests/flow-integration.test.mjs` مسیر consent→intake→تصمیم→publish-blocked→rate-limit→owner-session را end-to-end با fake Telegram پوشش می‌دهد. آزمون با بات/کانال واقعی نشده. |
+| مقصدها | سرویس + repository + policy موجود؛ اکنون `GET/POST /api/admin/destinations` (بررسی live با `getChat`/`getChatMember`) و بخش UI در پنل اضافه شده. با بات واقعی آزمایش نشده. |
+| Owner MTProto | **فقط Vercel + ورود QR (جایگزین کد پیامکی/2FA به فرمان مالک)**: `requestQrLogin`/`pollQrLogin` با `auth.exportLoginToken` (و `_switchDC`+`importLoginToken` برای migration دیتاسنتر، دقیقاً مثل `signInUserWithQrCode` خود GramJS)؛ هر مرحله کلاینت تازه با همان StringSession؛ پیشرفت در cookie رمزنگاری‌شده AES-256-GCM (`AUTH_RATE_LIMIT_SECRET`)؛ QR در پنل با پکیج `qrcode` سمت سرور ساخته می‌شود و هر ~۲.۵ ثانیه poll می‌شود؛ session نهایی فقط در Vault. **نیازی به ثبت API در my.telegram.org نیست**: `resolveMtprotoCredentials` جفت `TELEGRAM_API_ID/HASH` را اگر تنظیم شده باشد استفاده می‌کند وگرنه جفت عمومی Telegram Desktop (api_id 2040) را به‌عنوان پیش‌فرض می‌گیرد (override نامعتبر → fail-closed). relay پنل→worker و `WORKER_CONTROL_*` حذف شدند؛ `worker.mjs` فقط drainer اختیاری است. publisher با گارد مشترک `buildPublishCommand` + `channels.getSendAs` تازه + `dropAuthor` + random_id پایدار + `FLOOD_WAIT`/`PUBLISH_UNCERTAIN`؛ همه با fake client تست شده (`tests/mtproto-flow.test.mjs`). ورود و انتشار زنده انجام نشده. |
+| صف و انتشار | dispatcher تک‌نویسنده با طبقه‌بندی complete/defer/fail/uncertain. در حالت فقط-Vercel: cron روزانه (`0 3 * * *`) اکنون **publish و delete** را هم با `createPublisherFromEnv` تخلیه می‌کند؛ دکمهٔ «تخلیهٔ صف» در پنل (`POST /api/admin/drain`) همین کار را دستی انجام می‌دهد؛ drain داخلی webhook فقط jobهای Bot API. `worker.mjs` (advisory lock) به‌صورت اختیاری برای VPS باقی است. روی محیط واقعی اجرا نشده‌اند. |
+| حذف | پارسر `/delete` محدود به مقصد + route گروهی + handler با لاگیک مقصد/۴۸ ساعت + تست E2E محلی. با Telegram واقعی آزمایش نشده. |
+| staging / rollout | محیط و مقصدهای جداگانه، media matrix زنده، پشتیبان/بازیابی و بررسی امنیتی مستقل هنوز تأیید نشده‌اند. |
 
 **تفاوت مهم:** API و تست سبز یا Vercel `READY` به معنی ثبت webhook، دریافت محتوای کاربر یا انتشار موفق نیست. وضعیت اخیر محیط‌ها را پیش از هر تغییر دوباره با metadata بررسی کنید.
 
@@ -55,49 +53,53 @@
 - Vercel project موجود: `telegram-bot-panel`, project ID `prj_j6JRZBtY9lyrKyBocr0gdIKTGIWp`, team `team_lwUuKItKf4A0uxFKx1uA3xBF`. دامنه: `https://telegram-bot-panel-nine.vercel.app`؛ RP ID به همان hostname وابسته است. Source به GitHub متصل است و production branch تنظیم‌شدهٔ پروژه `main` بود. این جلسه فقط روی شاخهٔ فوق کار کرده است.
 - آخرین deployment production که در این گفتگو صریحاً بررسی شد: `dpl_61QhH8PYS5fxgELUNu354fz2QTzb`, commit `46ddf180247375c08b97ec2ed3fa8cc090c2be90`, `READY` و `PROMOTED` با `aliasAssigned`. بعد از آن `af001f5` روی شاخه push شد، ولی deploy production آن در این گفتگو انجام یا تأیید نشد؛ صرف preview خودکار را production تصور نکنید.
 - پیش‌تر `dpl_1HUQee68eSaPRbTnxmvErjVDuSLx` شامل routeهای صریح nested Passkey بود. Build قبلی به علت framework autodetection و `unused_function` مشکل داشت؛ `framework: null` در commit `063bf0e` راه‌حل بود. Node 26 دربارهٔ گسترهٔ engines و install script مربوط به `argon2@0.45.2` هشدار داد؛ عملکرد deployment جدید/بسته‌بندی را دوباره بررسی کنید.
-- در بررسی قبلی وجود envهای production با نام‌های `DATABASE_URL`, `AUTH_RATE_LIMIT_SECRET`, `PANEL_BOOTSTRAP_KEY`, `PANEL_BASE_URL`, `WEBAUTHN_RP_ID` تأیید شد، بدون افشای مقدار. `PANEL_BOOTSTRAP_KEY` را کاربر خودش در تنظیمات حساس Vercel گذاشت. وضعیت فعلی، targetها و feature flagها را از metadata بازبینی کنید؛ مقدار secret را نخوانید/نمایش ندهید. SSO protection قبلاً `all_except_custom_domains` بود.
+- envهای production: `DATABASE_URL`, `AUTH_RATE_LIMIT_SECRET`, `PANEL_BOOTSTRAP_KEY`, `PANEL_BASE_URL`, `WEBAUTHN_RP_ID` (قبلی) + اکنون `TELEGRAM_WEBHOOK_ENABLED=1`, `TELEGRAM_WEBHOOK_SECRET`, `CRON_SECRET` (ساختهٔ agent با مقادیر تصادفی، هدف production، مقادیر فقط در فایل gitignored `local-secrets.env.txt` و connector؛ هرگز در chat/git). `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` **اختیاری** است: بدون آن‌ها ورود QR و publish با جفت عمومی Telegram Desktop (پیش‌فرض `resolveMtprotoCredentials`) کار می‌کند؛ اگر مالک جفت خودش را بگذارد، override معتبر لازم است (نیمه‌عتبر → fail-closed). `PANEL_BOOTSTRAP_KEY` را کاربر خودش در تنظیمات حساس Vercel گذاشت. وضعیت فعلی، targetها و feature flagها را از metadata بازبینی کنید؛ مقدار secret را نخوانید/نمایش ندهید. SSO protection قبلاً `all_except_custom_domains` بود.
 - `fetch_page` و curl از محیط قبلی به دامنه به `SSL_ERROR_SYSCALL` رسیدند و `list_deployment_files` برای یکی از buildها 404 داد؛ علت قطعی معلوم نشد. تجربهٔ واقعی Owner در پنل شاهد جداگانهٔ دسترسی اوست. غیرفعال‌سازی TLS یا تغییر دامنه راه‌حل مجاز نیست.
+- در این جلسه preview شاخهٔ کاری با commit `ab15605` با موفقیت build شد: `dpl_Barjur9s8Xp8EAF1tANpRdcfSzke`، `READY`، alias `telegram-bot-panel-git-arena-581b7aa4-tel-d30857-shahin-saberi4.vercel.app` (curl مستقیم از sandbox همچنان `SSL_ERROR_SYSCALL` است). خطای اولیهٔ `dpl_Dr93caum449JTz2NnTPx3MeqLd1M` به‌خاطر cron بیش از یک‌بار در روز روی پلن Hobby بود و با `0 3 * * *` حل شد. PR #2 از این شاخه به `main` باز است (migration ۳ اعمال و envهای webhook/cron ساخته شده‌اند؛ تا تأیید مالک merge نشود).
 - Supabase POC موجود: project ref `tngkizgsaczmixbfbgml`, Free, Frankfurt `eu-central-1`. آخرین بررسی metadata وضعیت `ACTIVE_HEALTHY` برای پروژه، DB و pooler بود. وضعیت لحظه‌ای را دوباره چک کنید؛ بدون گرفتن/افشای credential.
-- دو migration طبق گزارش بستهٔ قبلی روی POC اجرا شده‌اند. در این جلسه مجدداً اعمال نشدند و ledger زنده مستقل تأیید نشده است. checksum نسخه‌های مخزن:
+- **بازسازی کامل DB به فرمان مالک (۲۰۲۶-۱۲-۰۱) انجام شد**: preserve از `admin_accounts`(1) + `webauthn_credentials`(2) + `admin_sessions`(5) + `bot_integrations`(1 با `@crush_sh_bot:active` و vault pointer دست‌نخورده) → `drop schema app_private cascade` → اجرای migrationهای ۱، ۲ (با guard نقش `telegram_panel_runtime` تا رمز `DATABASE_URL` موجود حفظ شود) و ۳ از همان فایل‌های مخزن → بازگردانی preserve → حذف `_preserve`. ledger زنده اکنون **۳ سطر** با checksum دقیق فایل‌ها (`286fdbc3…`/`fb4883c2…`/`a256af3f…`)، ۱۷ جدول، ۱۶ policy نقش runtime. Vault (توکن بات/نشست Owner) اصلاً دست نخورده. checksum نسخه‌های مخزن:
   - `202612010001_core.sql`: `286fdbc35cf97d488d105ddce173d37b5a7b6e6e078302c0926b4ce079704fe5`
   - `202612010002_runtime_role.sql`: `fb4883c29c0fe4651772a8a821d1f22380c8006233666bc668cc75f74ff43fb5`
-- `db/migrate.mjs` فعلاً فقط نسخه‌های ۱ و ۲ را پشتیبانی می‌کند. برای schema جدید باید migration افزایشی جدید، پشتیبانی ledger/sequence/checksum و تست‌های مربوطه نوشته شود؛ فایل‌های اعمال‌شده را ویرایش نکنید.
+- `db/migrate.mjs` نسخه‌های ۱ ← ۲ ← ۳ را با بررسی sequence و checksum اعمال می‌کند. **هر سه (۱، ۲، ۳) اکنون روی Supabase زنده اعمال شده‌اند** (بازسازی فوق)؛ checksum مخزنی migration سوم: `a256af3f674e6ac20b4d6146cd36d4b6da5585ed6afa1671e4fdf5ca4d4c22a5`. فایل‌های اعمال‌شده را ویرایش نکنید؛ تغییر schema فقط با migration جدید نسخه‌دار از طریق runner.
 
 ## ۵. نقشهٔ کد
 
-- `public/index.html`, `public/app.js`, `public/styles.css`: پنل فارسی فعلی؛ ساختار عملیاتی مربوط به دریافت/صف/MTProto هنوز کامل نیست.
+- `public/index.html`, `public/app.js`, `public/styles.css`: پنل فارسی؛ بخش‌های مقاصد، صف بازبینی (تأیید/رد با step-up)، مدیران تلگرام و ورود/قطع نشست Owner اضافه شده‌اند.
 - `src/services/admin-auth-service.mjs`, `src/security/admin-auth.mjs`, `src/http/admin-auth-routes.mjs`, `api/auth/`: bootstrap، session، Argon2id، WebAuthn، CSRF، routeهای صریح nested.
-- `src/services/bot-integration-service.mjs`: verify با `getMe`، ذخیره در Vault، audit و قطع؛ شناسهٔ درست `actor.adminId` است.
-- `src/integrations/telegram-bot-api.mjs`: client با origin ثابت، timeout، پاسخ محدود و متدهای پایه و menu. URL محتوی token است و نباید log شود. هیچ retry اتوماتیک در menu انجام نمی‌شود.
-- `src/runtime/telegram-webhook-runtime.mjs`, `src/http/telegram-webhook.mjs`, `src/services/telegram-update-ingestion.mjs`: webhook خاموش پیش‌فرض؛ فقط دریافت امن، hash/update ID و metadata/known-chat. Raw content را ذخیره نمی‌کند؛ برای workflow کامل باید قرارداد و ذخیره‌سازی لازم افزوده شود.
-- `src/domain/destination-policy.mjs`, `src/services/destination-service.mjs`: گیت مقصد، اطلاعات known chat و rights. اتصال به UI/API کامل نشده.
-- `src/domain/moderation.mjs`, `src/services/submission-decision-service.mjs`, `src/repositories/postgres-repository.mjs`: تصمیم optimistic-concurrency؛ approve یک publish intent و audit را در همان transaction ثبت می‌کند. تکرار یا تضاد version رد می‌شود، reject job نمی‌سازد، و تضاد outbox rollback می‌شود. **خود job به معنی مجوز ارسال نیست**؛ worker آینده باید تمام گیت‌های مقصد، Owner و send-as را دوباره enforce کند.
-- `src/http/admin-routes.mjs`, `api/admin/submission-decision.mjs`: مسیر `POST /api/admin/submission-decision`، ولی UI و intake پرونده متصل نیستند. بدنهٔ مفهومی `submissionId`, `decision`, `expectedVersion`؛ session کامل، origin/CSRF و fresh step-up لازم‌اند. مستقرشدن این commit در production تأیید نشده است.
-- `src/domain/publish-policy.mjs`: گارد ساخت command برای owner identity و send-as؛ وجود آن به معنی تحقق MTProto نیست.
-- `db/migrations/`, `db/migrate.mjs`, `tests/`: schema و migration runner و تست. برخی integration testها با PGlite ایزوله‌اند، نه Supabase واقعی.
+- `src/services/bot-integration-service.mjs`: verify با `getMe`، ذخیره در Vault، audit و قطع.
+- `src/integrations/telegram-bot-api.mjs`: client با origin ثابت، timeout، پاسخ محدود، menu و copyMessage/copyMessages/deleteMessage؛ خطاها فقط reason شناسنامه‌ای دارند (متن خام Telegram ذخیره/نمایش داده نمی‌شود).
+- `src/domain/user-flow.mjs`, `src/domain/intake.mjs`: کدک consent/menu/callback، طبقه‌بندی محتوا، پارسر لینک پیام/آلبوم، `parsePublishRequest`/`parseDeleteRequest` و مچ‌کردن مقصد.
+- `src/services/update-router.mjs`: مسیریابی تک‌transactionی updateها (خصوصی/گروه/کانال) → intentهای outbox با dedupe؛ ورودی webhook.
+- `src/runtime/telegram-webhook-runtime.mjs`, `src/http/telegram-webhook.mjs`: webhook با router + afterIngest (drain داخلی، بدون publish)؛ `TELEGRAM_WEBHOOK_ENABLED` پیش‌فرض خاموش.
+- `src/services/outbox-dispatcher.mjs`: executor تک‌نویسنده با handlerهای menu/callback_answer/notify/intake_copy/moderation_card/card_update/publish/delete/reconcile و طبقه‌بندی خطا (uncertain/defer/fail/giveUp).
+- `src/integrations/mtproto-session.mjs`: مراحل بی‌حالت ورود QR (`requestQrLogin`/`pollQrLogin`/`revokeOwnerSession` + `resolveMtprotoCredentials` با پیش‌فرض Desktop) برای serverless؛ `src/security/owner-login-state.mjs`: codec cookie رمزنگاری‌شدهٔ پیشرفت ورود (TTL ۱۰ دقیقه)؛ `src/services/owner-session-service.mjs`: سرویس درون‌فرایندی (Vault در یک transaction، بدون session در پاسخ)؛ `src/integrations/mtproto-publisher.mjs` + `createPublisherFromEnv`: publish با `send_as=channel` fail-closed.
+- `worker.mjs`: فقط drainer اختیاری با `pg_try_advisory_lock` (بدون control server — ورود Owner از پنل serverless انجام می‌شود)؛ برای استقرار VPS اختیاری.
+- `api/cron/drain.mjs` + `vercel.json#crons`: drain روزانهٔ `0 3 * * *` با `CRON_SECRET`؛ شامل publish/delete از طریق `createPublisherFromEnv` (بدون MTProto، publish defer امن).
+- `src/http/admin-routes.mjs`: مسیرهای `destinations`، `submissions`، `telegram-admins`، `owner-session` (GET + `qr/start` + `qr/poll` + cancel/disconnect با cookie state و تصویر QR از `qrcode`)، `webhook` (GET + enable/disable)، `drain` (POST)؛ همه با session، origin/CSRF و fresh step-up؛ `telegramFactory` تزریق‌پذیر برای تست.
+- `src/domain/publish-policy.mjs`: گارد مشترک `buildPublishCommand` (state، مقصد کانالی، هویت owner، اثبات send-as تازه) که dispatcher و publisher هر دو از آن عبور می‌کنند.
+- `db/migrations/202612010003_flow.sql`, `db/migrate.mjs`: migration سوم + runner سه‌نسخه‌ای.
+- `tests/`: ۷۹ تست شامل `flow-integration.test.mjs` (E2E PGlite)، `mtproto-flow.test.mjs` (مراحل ورود QR stateless/codec/service/publisher/setWebhook با fake) و `admin-http.test.mjs` (مسیرهای webhook + QR owner-login). برخی integrationها با PGlite ایزوله‌اند، نه Supabase واقعی.
 
 ## ۶. کارهای باقی‌مانده، ترتیب پیشنهادی
 
-1. وضعیت Git، Vercel و Supabase را مجدداً بررسی کنید؛ تغییرات کاری کاربر را حفظ کنید. `git status`, `git log`, metadata deployment و health را ببینید. فقط روی شاخهٔ جاری جلسه کار کنید. تغییرات `af001f5` را قبل از انتشار production بازبینی و preview test کنید.
-2. قرارداد داده و migration افزایشی را برای کاربران/consent/menu، inbox/outbox و stateهای پردازش طراحی کنید. webhook فعلی raw update را عمداً نگه نمی‌دارد؛ با حفظ حریم خصوصی باید دادهٔ کافی برای پردازش پایدار به transaction وارد شود. duplicate update و crash نباید silent loss یا ارسال تکراری بدون کنترل بسازد.
-3. `/start`، disclosure و opt-in، شمارهٔ داخلی، منوی پایدار قابل ویرایش، callback authorization، نرخ و خطای کاربر را با تست unit/integration پیاده و متصل کنید. API تلگرام side effect بیرونی است؛ timeout مبهم و retry را با state/reconciliation طراحی کنید.
-4. onboarding گروه خصوصی و کانال، dropdown قابل جست‌وجو، بررسی حقوق server-side، CSRF/step-up/audit و جداسازی staging/production را کامل کنید. برای group/card/callback اجازه بر اساس Telegram user ID و گروه مجاز، نه username یا callback data، باشد.
-5. intake رسانه/آلبوم، کپی به گروه، کارت هویت جدا و تصمیم‌های اتمیک، صف پایدار و consumer را تکمیل کنید. PGMQ به‌تنهایی single-writer یا exactly-once را تضمین نمی‌کند. بررسی double-click، redelivery، timeout و عدم انتشار مورد ردشده لازم است.
-6. worker پایدار و single-writer با قفل و drain، کلید امن، session محدودشده، تطبیق `owner_user_id`, secure manual login/2FA relay و revoke بسازید. Runtime و هزینه/entitlement را با شرایط واقعی موجود بررسی کنید؛ Function کوتاه Vercel جای daemon نیست.
-7. در staging آزمایش `channels.getSendAs`, `send_as=channel`, `drop_author`, متن/عکس/ویدیو/voice/document/album/forward و نمایش واقعی sender در کلاینت‌ها. `FLOOD_WAIT` باید رعایت شود؛ timeout مبهم به `PUBLISH_UNCERTAIN` و reconciliation برود، retry کور و paid bypass ممنوع.
-8. انتشار مدیر، حذف با parser محدود به مقصد و تأیید، حقوق و سن پیام، audit و uncertain state؛ هیچ URL دلخواه fetch نشود. retention، disclosure، feed در برابر Discussion و حذف قدیمی هنوز تصمیم/تست دقیق می‌خواهند.
-9. امنیت و عملیات: security review مستقل، حداقل دسترسی، no-secret logging، دو Passkey/recovery، backup/restore، monitoring، alert، rollback و revoke تمرین شوند. سپس rollout تدریجی و تست‌های متناسب با مجوز Owner روی مقصد انتخاب‌شده.
-
+1. **ورود Owner با QR از پنل** (serverless، بدون VPS و بدون ثبت API): دکمهٔ «نمایش کد QR ورود» → اسکن با تلفن اصلی → نشست فقط در Vault. (`TELEGRAM_API_ID/HASH` در Vercel اختیاری است؛ فقط اگر مالک جفت خودش را بخواهد.)
+3. **فعال‌سازی webhook با دکمهٔ پنل** (پس از اطمینان از `TELEGRAM_WEBHOOK_ENABLED=1` و secret): سپس `/start` واقعی، منو، consent و دریافت محتوا را با `@crush_sh_bot` آزمایش کنید.
+4. **تنظیم مقاصد از پنل**: `getChat`/`getChatMember` برای گروه staging و کانال مقصد؛ سپس ادمین‌های تلگرام. (known_chats در بازسازی DB صفر شد — ابتدا یک پیام به بات بفرستید.)
+5. **انتشار staging**: publish واقعی روی کانال مقصد؛ بررسی `channels.getSendAs`/`send_as=channel`/`drop_author`؛ `FLOOD_WAIT` رعایت و timeout به `PUBLISH_UNCERTAIN` (retry کور ممنوع). تخلیه با cron روزانه یا دکمهٔ «تخلیهٔ صف».
+6. **آزمون حذف/آلبوم/رسانه**: `/delete` با لینک مقصد، آلبوم و media matrix.
+7. **امنیت و عملیات**: security review مستقل، backup/restore، monitoring، rollback و revoke؛ سپس merge PR #2 و rollout تدریجی با مجوز Owner. (worker اختیاری VPS فقط در صورت نیاز به drain لحظه‌ای.)
 ## ۷. تست و شواهد
 
-آخرین اجرای محلی پس از `af001f5`: `npm ci`، `npm test` **۶۵/۶۵ موفق**؛ `npm audit` **صفر آسیب‌پذیری**. شامل تست HTTP با stub و PGlite برای migration، ثبت اتمیک تصمیم، audit و rollback است. این نتایج تست زندهٔ Telegram، تست load، ممیزی امنیتی مستقل یا اثبات سازگاری runtime تولید نیست.
+آخرین اجرای محلی (این جلسه، پس از معماری فقط-Vercel): `npm ci`، `npm test` **۷۹/۷۹ موفق**؛ `npm audit` **صفر آسیب‌پذیری** (شامل `telegram@2.26.22`). پوشش: migrationهای ۱–۳ با PGlite، E2E جریان کاربر (رضایت→اینتیک→تصمیم→انتشار مسدود→نرخ→نشست owner)، state machine ورود Owner، گردش publish با fake MTProto (send-as/هویت/FLOOD_WAIT)، relay بدون افشای session، webhook با stub، تصمیم اتمیک و rollback. smoke سرور dev: UI و routeهای جدید پاسخ درست دادند. این نتایج تست زندهٔ Telegram، تست load، ممیزی امنیتی مستقل یا اثبات سازگاری runtime تولید نیست.
 
 ```bash
 npm ci
 npm test
 npm audit
-# این دستور dry-run است؛ پیش از هر اعمال migration، runner و project را مستقل بررسی کنید:
+# پس از تنظیم DATABASE_URL واقعی؛ ابتدا ledger و checksum را بررسی کنید:
 npm run db:migrate
+# worker (پس از تنظیم env):
+npm run worker
 ```
 
 پیش از خروج، وضعیت تست‌ها، commit، preview/production و موارد انجام‌نشده را جداگانه گزارش کنید. از پیام «کامل شد» بدون اثبات end-to-end استفاده نکنید.

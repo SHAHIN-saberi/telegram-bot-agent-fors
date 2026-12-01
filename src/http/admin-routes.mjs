@@ -1,5 +1,13 @@
 import { ApplicationError } from '../domain/errors.mjs';
+import { configureDestination } from '../services/destination-service.mjs';
 import { decideSubmissionForPanel } from '../services/submission-decision-service.mjs';
+import { createOwnerSessionService } from '../services/owner-session-service.mjs';
+import { createOutboxDispatcher } from '../services/outbox-dispatcher.mjs';
+import { createPublisherFromEnv } from '../integrations/mtproto-publisher.mjs';
+import { createOwnerLoginStateCodec, OWNER_LOGIN_COOKIE } from '../security/owner-login-state.mjs';
+import { qrLoginUrl } from '../integrations/mtproto-session.mjs';
+import QRCode from 'qrcode';
+import { TelegramBotApi } from '../integrations/telegram-bot-api.mjs';
 import {
   ensureOriginHeader,
   getClientKey,
@@ -17,12 +25,107 @@ function isAuthorized(actor) {
   return actor?.active === true && actor.role === 'superadmin' && actor.authLevel === 'full';
 }
 
-export function createAdminHandler({ authService, botIntegrationService, repository, config } = {}) {
+const GET_ROUTES = new Set([
+  '/bot-token',
+  '/destinations',
+  '/submissions',
+  '/telegram-admins',
+  '/owner-session',
+  '/webhook',
+]);
+const POST_ROUTES = new Set([
+  '/bot-token',
+  '/bot-token/disconnect',
+  '/submission-decision',
+  '/destinations',
+  '/telegram-admins',
+  '/owner-session/qr/start',
+  '/owner-session/qr/poll',
+  '/owner-session/cancel',
+  '/owner-session/disconnect',
+  '/webhook/enable',
+  '/webhook/disable',
+  '/drain',
+]);
+const DELETE_ROUTE_PATTERN = /^\/telegram-admins\/([1-9]\d{0,18})$/;
+const SUBMISSION_ROUTE_PATTERN = /^\/submissions\/([1-9]\d{0,18})$/;
+
+function readCookieValue(req, name) {
+  const header = req.headers?.cookie;
+  if (typeof header !== 'string') return null;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function ownerLoginCookieHeader(config, value, maxAgeSeconds) {
+  const attrs = [
+    `${OWNER_LOGIN_COOKIE}=${value}`,
+    'Path=/api/admin/owner-session',
+    'HttpOnly',
+    'SameSite=Strict',
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (config.secureCookies) attrs.push('Secure');
+  return attrs.join('; ');
+}
+
+async function qrDataUrl(token) {
+  try {
+    return await QRCode.toDataURL(qrLoginUrl(token), {
+      width: 300,
+      margin: 2,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#1f2d3d', light: '#ffffff' },
+    });
+  } catch {
+    throw new ApplicationError('OWNER_QR_FAILED', 502);
+  }
+}
+
+function parseLimit(value, fallback = 50) {
+  const parsed = Number.parseInt(value ?? '', 10);
+  if (!Number.isSafeInteger(parsed)) return fallback;
+  return Math.min(Math.max(parsed, 1), 100);
+}
+
+export function createAdminHandler({
+  authService,
+  botIntegrationService,
+  repository,
+  config,
+  telegramFactory = (token) => new TelegramBotApi({ token }),
+  ownerSessionService = null,
+  env = process.env,
+} = {}) {
   if (!authService || typeof authService.requireFullSession !== 'function'
       || typeof botIntegrationService?.getStatus !== 'function'
       || !repository || typeof repository.getAdminSession !== 'function'
       || !config || typeof config.origin !== 'string') {
     throw new TypeError('Auth service, admin service, repository, and validated config are required');
+  }
+
+  // Sealed-cookie codec for the owner login steps; absent when the encryption
+  // secret is missing — owner login then fails closed with OWNER_LOGIN_UNAVAILABLE.
+  let loginStateCodec = null;
+  if (typeof config.rateLimitSecret === 'string' && config.rateLimitSecret.length >= 16) {
+    loginStateCodec = createOwnerLoginStateCodec({ secret: config.rateLimitSecret });
+  }
+
+  let ownerServiceInstance = null;
+  function ownerService() {
+    ownerServiceInstance ??= ownerSessionService
+      ?? createOwnerSessionService({ repository, env });
+    return ownerServiceInstance;
   }
 
   return async function adminHandler(req, res) {
@@ -42,20 +145,24 @@ export function createAdminHandler({ authService, botIntegrationService, reposit
 
     const method = req.method ?? 'GET';
     const route = pathname.slice('/api/admin'.length);
+    const submissionMatch = SUBMISSION_ROUTE_PATTERN.exec(route);
+    const deleteMatch = DELETE_ROUTE_PATTERN.exec(route);
     try {
-      if (route !== '/bot-token' && route !== '/bot-token/disconnect' && route !== '/submission-decision') {
+      const isGet = method === 'GET' && (GET_ROUTES.has(route) || Boolean(submissionMatch));
+      const isPost = method === 'POST' && POST_ROUTES.has(route);
+      const isDelete = method === 'DELETE' && Boolean(deleteMatch);
+      if (!isGet && !isPost && !isDelete) {
         req.resume?.();
-        send(res, 404, { error: 'NOT_FOUND' });
-        return;
-      }
-      if (method !== 'GET' && method !== 'POST') {
-        req.resume?.();
-        send(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { allow: route === '/bot-token' ? 'GET, POST' : 'POST' });
-        return;
-      }
-      if (method === 'GET' && route !== '/bot-token') {
-        req.resume?.();
-        send(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { allow: 'POST' });
+        if (GET_ROUTES.has(route) || POST_ROUTES.has(route) || submissionMatch || deleteMatch) {
+          const allow = [
+            GET_ROUTES.has(route) || submissionMatch ? 'GET' : null,
+            POST_ROUTES.has(route) ? 'POST' : null,
+            deleteMatch ? 'DELETE' : null,
+          ].filter(Boolean).join(', ');
+          send(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { allow });
+        } else {
+          send(res, 404, { error: 'NOT_FOUND' });
+        }
         return;
       }
 
@@ -63,15 +170,75 @@ export function createAdminHandler({ authService, botIntegrationService, reposit
       const full = await authService.requireFullSession(bound.token);
       if (!isAuthorized(full.session)) throw authError('AUTHORIZATION_REQUIRED', 403);
 
-      if (method === 'GET') {
-        const status = await botIntegrationService.getStatus();
-        send(res, 200, { ok: true, ...status });
+      if (isGet) {
+        if (route === '/bot-token') {
+          const status = await botIntegrationService.getStatus();
+          send(res, 200, { ok: true, ...status });
+          return;
+        }
+        if (route === '/destinations') {
+          const destinations = await repository.transaction((tx) => tx.listDestinations());
+          send(res, 200, { ok: true, destinations });
+          return;
+        }
+        if (route === '/submissions') {
+          const url = new URL(req.url ?? '/', 'https://panel.invalid');
+          const state = url.searchParams.get('state');
+          const submissions = await repository.transaction((tx) => tx.listSubmissions({
+            limit: parseLimit(url.searchParams.get('limit')),
+            state: state && state !== 'all' ? state : null,
+          }));
+          send(res, 200, { ok: true, submissions });
+          return;
+        }
+        if (submissionMatch) {
+          const submission = await repository.transaction(
+            (tx) => tx.getSubmission(Number(submissionMatch[1])),
+          );
+          send(res, 200, { ok: true, submission });
+          return;
+        }
+        if (route === '/telegram-admins') {
+          const admins = await repository.transaction((tx) => tx.listTelegramAdmins());
+          send(res, 200, { ok: true, admins });
+          return;
+        }
+        if (route === '/owner-session') {
+          const status = await ownerService().status();
+          send(res, 200, { ok: true, ownerSession: status });
+          return;
+        }
+        if (route === '/webhook') {
+          const flag = String(env.TELEGRAM_WEBHOOK_ENABLED ?? '').toLowerCase();
+          const secret = env.TELEGRAM_WEBHOOK_SECRET;
+          send(res, 200, { ok: true, webhook: {
+            enabled: flag === '1' || flag === 'true',
+            url: `${config.origin}/webhooks/telegram`,
+            secretConfigured: typeof secret === 'string' && secret.length >= 6,
+          } });
+          return;
+        }
+        send(res, 404, { error: 'NOT_FOUND' });
         return;
       }
 
       ensureOriginHeader(req);
       verifyCsrf(req, bound.session, config);
       await authService.requireFreshStepUp(full.session);
+
+      if (isDelete) {
+        const telegramUserId = Number(deleteMatch[1]);
+        if (full.session.telegramUserId !== null
+            && Number(full.session.telegramUserId) === telegramUserId) {
+          throw authError('ADMIN_SELF_REMOVAL_FORBIDDEN', 403);
+        }
+        const admins = await repository.transaction((tx) => tx.removeTelegramAdmin({
+          actor: full.session, telegramUserId,
+        }));
+        send(res, 200, { ok: true, admins });
+        return;
+      }
+
       if (route === '/submission-decision') {
         const body = await readJsonBody(req);
         const result = await decideSubmissionForPanel({
@@ -86,14 +253,175 @@ export function createAdminHandler({ authService, botIntegrationService, reposit
         send(res, 200, { ok: true, ...status });
         return;
       }
+      if (route === '/telegram-admins') {
+        const body = await readJsonBody(req);
+        const admins = await repository.transaction((tx) => tx.upsertTelegramAdmin({
+          actor: full.session,
+          telegramUserId: body.telegramUserId,
+          displayName: body.displayName,
+          createdBy: full.session.telegramUserId,
+        }));
+        send(res, 200, { ok: true, admins });
+        return;
+      }
+      if (route === '/destinations') {
+        const body = await readJsonBody(req);
+        const integration = await repository.getBotIntegration();
+        const token = await repository.getActiveBotToken();
+        if (!integration || integration.status !== 'active'
+            || !integration.botUserId || !token) {
+          throw new ApplicationError('BOT_NOT_CONFIGURED', 400);
+        }
+        const destination = await configureDestination({
+          actor: full.session,
+          environment: body.environment,
+          purpose: body.purpose,
+          chatId: body.chatId,
+          expectedBotUserId: integration.botUserId,
+          telegram: telegramFactory(token),
+          repository,
+        });
+        send(res, 200, { ok: true, destination });
+        return;
+      }
 
-      const body = await readJsonBody(req);
-      const status = await botIntegrationService.saveToken({
-        actor: full.session,
-        token: body.token,
-        clientKey: getClientKey(req),
-      });
-      send(res, 200, { ok: true, ...status });
+      const service = ownerService();
+      const clearLoginCookie = ownerLoginCookieHeader(config, '', 0);
+      const loginCookieMaxAge = Math.floor((loginStateCodec?.ttlMs ?? 600_000) / 1000);
+      if (route === '/owner-session/qr/start') {
+        if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
+        const result = await service.startQrLogin();
+        if (result.status === 'connected') {
+          send(res, 200, {
+            ok: true,
+            login: { status: 'connected', ownerUserId: result.ownerUserId ?? null },
+          }, { 'set-cookie': clearLoginCookie });
+          return;
+        }
+        const image = await qrDataUrl(result.state.token);
+        send(res, 200, {
+          ok: true,
+          login: { status: 'qr', qrDataUrl: image, expiresAt: result.state.expiresAt },
+        }, {
+          'set-cookie': ownerLoginCookieHeader(
+            config, loginStateCodec.encode(result.state), loginCookieMaxAge,
+          ),
+        });
+        return;
+      }
+      if (route === '/owner-session/qr/poll') {
+        if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
+        const state = loginStateCodec.decode(readCookieValue(req, OWNER_LOGIN_COOKIE));
+        if (!state) throw new ApplicationError('OWNER_LOGIN_EXPIRED', 409);
+        const result = await service.pollQrLogin(state);
+        if (result.status === 'connected') {
+          send(res, 200, {
+            ok: true,
+            login: { status: 'connected', ownerUserId: result.ownerUserId ?? null },
+          }, { 'set-cookie': clearLoginCookie });
+          return;
+        }
+        // Waiting: refresh the sealed cookie (the token may have rotated).
+        const image = result.tokenRotated ? await qrDataUrl(result.state.token) : null;
+        send(res, 200, {
+          ok: true,
+          login: {
+            status: 'waiting',
+            qrDataUrl: image,
+            expiresAt: result.state.expiresAt,
+          },
+        }, {
+          'set-cookie': ownerLoginCookieHeader(
+            config, loginStateCodec.encode(result.state), loginCookieMaxAge,
+          ),
+        });
+        return;
+      }
+      if (route === '/owner-session/cancel') {
+        send(res, 200, { ok: true, login: { status: 'idle' } }, { 'set-cookie': clearLoginCookie });
+        return;
+      }
+      if (route === '/owner-session/disconnect') {
+        const result = await service.revokeAndDisconnect();
+        send(res, 200, { ok: true, ...result }, { 'set-cookie': clearLoginCookie });
+        return;
+      }
+
+      if (route === '/webhook/enable') {
+        const secret = env.TELEGRAM_WEBHOOK_SECRET;
+        if (typeof secret !== 'string' || secret.length < 6) {
+          throw new ApplicationError('WEBHOOK_SECRET_MISSING', 503);
+        }
+        const token = await repository.getActiveBotToken();
+        if (!token) throw new ApplicationError('BOT_NOT_CONFIGURED', 400);
+        const url = `${config.origin}/webhooks/telegram`;
+        try {
+          await telegramFactory(token).setWebhook({
+            url,
+            secretToken: secret,
+            allowedUpdates: ['message', 'channel_post', 'callback_query'],
+            dropPendingUpdates: true,
+          });
+        } catch (error) {
+          if (error instanceof ApplicationError) throw error;
+          throw new ApplicationError('WEBHOOK_REGISTRATION_FAILED', 502);
+        }
+        await repository.appendAudit({
+          actorAdminId: full.session.adminId,
+          action: 'webhook.enable',
+          resourceType: 'telegram_webhook',
+          metadata: { url },
+        });
+        send(res, 200, { ok: true, webhook: { enabled: true, url } });
+        return;
+      }
+      if (route === '/webhook/disable') {
+        const token = await repository.getActiveBotToken();
+        if (!token) throw new ApplicationError('BOT_NOT_CONFIGURED', 400);
+        try {
+          await telegramFactory(token).deleteWebhook({ dropPendingUpdates: false });
+        } catch (error) {
+          if (error instanceof ApplicationError) throw error;
+          throw new ApplicationError('WEBHOOK_REGISTRATION_FAILED', 502);
+        }
+        await repository.appendAudit({
+          actorAdminId: full.session.adminId,
+          action: 'webhook.disable',
+          resourceType: 'telegram_webhook',
+          metadata: {},
+        });
+        send(res, 200, { ok: true, webhook: { enabled: false } });
+        return;
+      }
+      if (route === '/drain') {
+        const dispatcher = createOutboxDispatcher({
+          repository,
+          telegramFactory,
+          mtproto: createPublisherFromEnv({ repository, env }),
+          config: {},
+        });
+        const summary = await dispatcher.drain({ limit: 20, maxMs: 8_000 });
+        await repository.appendAudit({
+          actorAdminId: full.session.adminId,
+          action: 'outbox.drain',
+          resourceType: 'outbox',
+          metadata: { processed: Number(summary.processed ?? 0) },
+        });
+        send(res, 200, { ok: true, ...summary });
+        return;
+      }
+
+      if (route === '/bot-token') {
+        const body = await readJsonBody(req);
+        const status = await botIntegrationService.saveToken({
+          actor: full.session,
+          token: body.token,
+          clientKey: getClientKey(req),
+        });
+        send(res, 200, { ok: true, ...status });
+        return;
+      }
+      send(res, 404, { error: 'NOT_FOUND' });
     } catch (requestError) {
       req.resume?.();
       const status = requestError instanceof ApplicationError ? requestError.status : 500;

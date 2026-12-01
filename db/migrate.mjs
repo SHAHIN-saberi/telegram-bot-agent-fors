@@ -7,11 +7,17 @@ import { createPostgresPoolFromEnvironment } from '../src/repositories/postgres-
 
 export const CORE_MIGRATION_VERSION = '202612010001_core';
 export const RUNTIME_ROLE_MIGRATION_VERSION = '202612010002_runtime_role';
-const SUPPORTED_MIGRATION_VERSIONS = new Set([CORE_MIGRATION_VERSION, RUNTIME_ROLE_MIGRATION_VERSION]);
+export const FLOW_MIGRATION_VERSION = '202612010003_flow';
+const SUPPORTED_MIGRATION_VERSIONS = new Set([
+  CORE_MIGRATION_VERSION,
+  RUNTIME_ROLE_MIGRATION_VERSION,
+  FLOW_MIGRATION_VERSION,
+]);
 const ADVISORY_LOCK_ID = '72819430001234';
 const CHECKSUM_PLACEHOLDER = '__MIGRATION_SHA256__';
 const MIGRATION_PATH = new URL('./migrations/202612010001_core.sql', import.meta.url);
 const RUNTIME_ROLE_MIGRATION_PATH = new URL('./migrations/202612010002_runtime_role.sql', import.meta.url);
+const FLOW_MIGRATION_PATH = new URL('./migrations/202612010003_flow.sql', import.meta.url);
 
 function migrationError(code = 'MIGRATION_DATABASE_ERROR') {
   return new ApplicationError(code, 503);
@@ -216,6 +222,74 @@ export async function runRuntimeRoleMigration(client, template, runtimePassword)
   return outcome;
 }
 
+/**
+ * Apply the incremental flow migration. It requires both earlier migrations because it
+ * grants on the runtime role and extends core tables.
+ */
+export async function runFlowMigration(client, template) {
+  if (!client || typeof client.query !== 'function') throw new TypeError('A PostgreSQL client is required');
+  const rendered = renderCoreMigration(template);
+  let transactionOpen = false;
+  let outcome;
+  let failure;
+
+  try {
+    await safeQuery(client, 'begin');
+    transactionOpen = true;
+    await safeQuery(client, 'select pg_advisory_xact_lock($1::bigint)', [ADVISORY_LOCK_ID]);
+
+    const ledger = await safeQuery(client, `
+      select version, checksum from app_private.schema_migrations
+    `);
+    const rows = ledger.rows ?? [];
+    if (rows.some((row) => !SUPPORTED_MIGRATION_VERSIONS.has(row.version))) {
+      throw new ApplicationError('MIGRATION_SEQUENCE_UNSUPPORTED', 409);
+    }
+    if (!rows.some((row) => row.version === CORE_MIGRATION_VERSION)
+        || !rows.some((row) => row.version === RUNTIME_ROLE_MIGRATION_VERSION)) {
+      throw new ApplicationError('MIGRATION_SEQUENCE_UNSUPPORTED', 409);
+    }
+
+    const applied = rows.find((row) => row.version === FLOW_MIGRATION_VERSION);
+    if (applied) {
+      if (!Buffer.from(applied.checksum).equals(rendered.checksum)) {
+        throw new ApplicationError('MIGRATION_CHECKSUM_MISMATCH', 409);
+      }
+      outcome = 'already_applied';
+    } else {
+      try {
+        await client.query(rendered.sql);
+      } catch {
+        throw migrationError('MIGRATION_FAILED');
+      }
+      const verified = await safeQuery(client, `
+        select checksum from app_private.schema_migrations where version = $1
+      `, [FLOW_MIGRATION_VERSION]);
+      if (verified.rows.length !== 1
+          || !Buffer.from(verified.rows[0].checksum).equals(rendered.checksum)) {
+        throw new ApplicationError('MIGRATION_CHECKSUM_MISMATCH', 409);
+      }
+      outcome = 'applied';
+    }
+
+    await safeQuery(client, 'commit');
+    transactionOpen = false;
+  } catch (error) {
+    failure = error instanceof ApplicationError ? error : migrationError();
+    if (transactionOpen) {
+      try {
+        await client.query('rollback');
+        transactionOpen = false;
+      } catch {
+        failure = migrationError('MIGRATION_ROLLBACK_FAILED');
+      }
+    }
+  }
+
+  if (failure) throw failure;
+  return outcome;
+}
+
 async function main(arguments_) {
   if (arguments_.includes('--help')) {
     console.log('Dry run: npm run db:migrate. Apply only with --apply, MIGRATION_APPROVAL=telegram-bot-poc, MIGRATION_DATABASE_URL, and (on first role setup) PANEL_DATABASE_RUNTIME_PASSWORD.');
@@ -237,6 +311,7 @@ async function main(arguments_) {
 
   const template = await readFile(MIGRATION_PATH, 'utf8');
   const runtimeRoleTemplate = await readFile(RUNTIME_ROLE_MIGRATION_PATH, 'utf8');
+  const flowTemplate = await readFile(FLOW_MIGRATION_PATH, 'utf8');
   const pool = await createPostgresPoolFromEnvironment({
     ...process.env,
     DATABASE_URL: migrationDatabaseUrl,
@@ -246,12 +321,16 @@ async function main(arguments_) {
     client = await pool.connect();
     const coreOutcome = await runCoreMigration(client, template);
     const runtimeRoleOutcome = await runRuntimeRoleMigration(client, runtimeRoleTemplate, runtimePassword);
+    const flowOutcome = await runFlowMigration(client, flowTemplate);
     console.log(coreOutcome === 'applied'
       ? 'Core migration applied.'
       : 'Core migration already applied with matching checksum.');
     console.log(runtimeRoleOutcome === 'applied'
       ? 'Least-privilege runtime role migration applied.'
       : 'Least-privilege runtime role migration already applied with matching checksum.');
+    console.log(flowOutcome === 'applied'
+      ? 'Flow migration applied.'
+      : 'Flow migration already applied with matching checksum.');
   } finally {
     client?.release();
     await pool.end().catch(() => {});

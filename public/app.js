@@ -48,6 +48,28 @@ const errorText = new Map([
   ['REQUEST_TOO_LARGE', 'درخواست از اندازهٔ مجاز بزرگ‌تر است.'],
   ['JSON_REQUIRED', 'درخواست معتبر نیست؛ صفحه را بازخوانی کنید.'],
   ['INTERNAL_ERROR', 'خطای داخلی رخ داد. اطلاعات محرمانه در پاسخ نمایش داده نمی‌شود.'],
+  ['BOT_NOT_CONFIGURED', 'اتصال بات هنوز برقرار نیست؛ ابتدا توکن را ذخیره کنید.'],
+  ['CHAT_NOT_KNOWN', 'این چت هنوز از سمت بات دیده نشده است؛ ابتدا پیامی در چت برای بات بفرستید.'],
+  ['DESTINATION_STORAGE_UNAVAILABLE', 'ذخیرهٔ مقصد در دسترس نیست؛ کمی بعد تلاش کنید.'],
+  ['TELEGRAM_CLIENT_UNAVAILABLE', 'کلاینت تلگرام در دسترس نیست؛ اتصال بات را بررسی کنید.'],
+  ['INVALID_DESTINATION_SELECTION', 'این چت برای این نقش و محیط مجاز نیست.'],
+  ['OWNER_LOGIN_UNAVAILABLE', 'ورود Owner در دسترس نیست؛ رمز رمزنگاری پنل تنظیم نشده است.'],
+  ['OWNER_LOGIN_EXPIRED', 'کد QR منقضی شد؛ دوباره بسازید.'],
+  ['OWNER_LOGIN_FAILED', 'ورود Owner ناموفق بود؛ تلگرام پاسخ معتبری نداد.'],
+  ['OWNER_QR_FAILED', 'ساخت یا تأیید QR ناموفق بود؛ دوباره تلاش کنید.'],
+  ['MTProto_NOT_CONFIGURED', 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID/HASH را در Vercel بررسی کنید.'],
+  ['MTProto_API_CREDENTIALS_INVALID', 'کلاینت MTProto رد شد؛ TELEGRAM_API_ID و TELEGRAM_API_HASH معتبر در Vercel تنظیم کنید.'],
+  ['WEBHOOK_SECRET_MISSING', 'رمز Webhook در محیط سرور تنظیم نشده است؛ فعال‌سازی ممکن نیست.'],
+  ['WEBHOOK_REGISTRATION_FAILED', 'تلگرام Webhook را ثبت نکرد؛ کمی بعد دوباره تلاش کنید.'],
+  ['SEND_AS_CHANNEL_REQUIRED', 'ارسال به‌عنوان کانال تأیید نشد؛ مقصد را بررسی کنید.'],
+  ['PUBLISH_BLOCKED_DESTINATION', 'مقصد انتشار فعال نیست؛ وضعیت صف را بررسی کنید.'],
+  ['PUBLISH_BLOCKED_OWNER_SESSION', 'نشست مالک برای انتشار وصل نیست.'],
+  ['PUBLISH_BLOCKED_PUBLISHER', 'منتشر MTProto در دسترس نیست.'],
+  ['PUBLISH_UNCERTAIN', 'نتیجهٔ انتشار نامطمئن است؛ وضعیت را در تلگرام بررسی کنید.'],
+  ['ADMIN_SELF_REMOVAL_FORBIDDEN', 'نمی‌توانید دسترسی خودتان را حذف کنید.'],
+  ['ADMIN_ALREADY_EXISTS', 'این مدیر قبلاً ثبت شده است.'],
+  ['INVALID_SUBMISSION_DECISION', 'درخواست تصمیم نامعتبر است؛ صفحه را بازخوانی کنید.'],
+  ['VERSION_CONFLICT', 'پرونده هم‌زمان تغییر کرده است؛ فهرست را بازخوانی کنید.'],
 ]);
 
 function messageFor(code) {
@@ -193,7 +215,11 @@ function updateEnrollmentCopy() {
 async function refreshSession() {
   const result = await api('/api/auth/session');
   renderSession(result);
-  if (result.stage === 'authenticated') await refreshBotStatus();
+  if (result.stage === 'authenticated') {
+    await refreshBotStatus();
+    // Keep the operations sections in sync after every login/step-up.
+    void refreshOperations();
+  }
   return result;
 }
 
@@ -458,6 +484,72 @@ async function performStepUp() {
   if (!stepUpIsFresh()) throw Object.assign(new Error('STEP_UP_REQUIRED'), { code: 'STEP_UP_REQUIRED' });
 }
 
+async function refreshWebhookStatus() {
+  if (currentSession.stage !== 'authenticated') return;
+  try {
+    const result = await api('/api/admin/webhook');
+    const hook = result.webhook ?? {};
+    const label = document.getElementById('webhook-status');
+    if (hook.enabled) {
+      label.textContent = 'فعال';
+      document.getElementById('enable-webhook').hidden = true;
+      document.getElementById('disable-webhook').hidden = false;
+    } else {
+      label.textContent = hook.secretConfigured === false ? 'غیرفعال (رمز محیطی موجود نیست)' : 'غیرفعال';
+      document.getElementById('enable-webhook').hidden = false;
+      document.getElementById('disable-webhook').hidden = true;
+    }
+  } catch {
+    document.getElementById('webhook-status').textContent = '—';
+  }
+}
+
+document.getElementById('enable-webhook').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  setBusy(button, true, 'در حال فعال‌سازی…');
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/webhook/enable', { method: 'POST', body: {} });
+    showToast('Webhook فعال شد؛ پیام‌های جدید از این لحظه دریافت می‌شوند.');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'فعال‌سازی Webhook');
+    await refreshWebhookStatus().catch(() => {});
+  }
+});
+
+document.getElementById('disable-webhook').addEventListener('click', async (event) => {
+  if (!window.confirm('Webhook غیرفعال شود؟ دریافت پیام جدید از بات متوقف می‌شود.')) return;
+  const button = event.currentTarget;
+  setBusy(button, true, 'در حال غیرفعال‌سازی…');
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/webhook/disable', { method: 'POST', body: {} });
+    showToast('Webhook غیرفعال شد.');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'غیرفعال‌سازی Webhook');
+    await refreshWebhookStatus().catch(() => {});
+  }
+});
+
+document.getElementById('drain-queue').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  setBusy(button, true, 'در حال تخلیه…');
+  try {
+    const result = await api('/api/admin/drain', { method: 'POST', body: {} });
+    const processed = Number(result.processed ?? 0);
+    showToast(processed > 0 ? `صف تخلیه شد: ${processed} مورد.` : 'صف خالی بود؛ چیزی برای تخلیه نبود.');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'تخلیهٔ صف');
+    await refreshSubmissions().catch(() => {});
+  }
+});
+
 async function refreshBotStatus() {
   if (botStatusLoading || currentSession.stage !== 'authenticated') return;
   botStatusLoading = true;
@@ -470,6 +562,7 @@ async function refreshBotStatus() {
       ? `@${result.username}`
       : 'تنظیم نشده';
     document.getElementById('disconnect-token').hidden = !result.configured;
+    await refreshWebhookStatus().catch(() => {});
   } catch (error) {
     const status = document.getElementById('bot-status');
     status.className = 'status-pill status-error';
@@ -552,13 +645,346 @@ document.getElementById('logout-button').addEventListener('click', async (event)
   }
 });
 
+/* ---------- operations: destinations, queue, admins, owner session ---------- */
+
+const STATE_LABELS = {
+  pending_review: 'در انتظار بازبینی',
+  approved: 'تأییدشده',
+  rejected: 'ردشده',
+  publishing: 'در حال انتشار',
+  published: 'منتشرشده',
+  publish_uncertain: 'انتشار نامطمئن',
+};
+const PURPOSE_LABELS = { moderation: 'بازبینی', publish: 'انتشار' };
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function listFailure(list, error) {
+  list.replaceChildren(el('li', 'data-empty', describeError(error)));
+}
+
+async function refreshDestinations() {
+  const list = document.getElementById('destinations-list');
+  try {
+    const result = await api('/api/admin/destinations');
+    const destinations = Array.isArray(result.destinations) ? result.destinations : [];
+    if (destinations.length === 0) {
+      list.replaceChildren(el('li', 'data-empty', 'مقصدی ثبت نشده است.'));
+      return;
+    }
+    list.replaceChildren(...destinations.map((destination) => {
+      const row = el('li');
+      const main = el('div', 'data-main');
+      main.append(
+        el('strong', null, `${destination.environment} · ${PURPOSE_LABELS[destination.purpose] ?? destination.purpose}`),
+        el('span', 'data-meta', `${destination.chatType ?? 'chat'} · ${destination.active ? 'فعال' : 'غیرفعال'}`),
+      );
+      const chatId = el('span', 'data-ltr', destination.chatId);
+      row.append(main, chatId);
+      return row;
+    }));
+  } catch (error) {
+    listFailure(list, error);
+  }
+}
+
+async function refreshSubmissions() {
+  const list = document.getElementById('submissions-list');
+  const filter = document.getElementById('submission-filter').value;
+  try {
+    const query = filter && filter !== 'all' ? `?state=${encodeURIComponent(filter)}&limit=50` : '?limit=50';
+    const result = await api(`/api/admin/submissions${query}`);
+    const submissions = Array.isArray(result.submissions) ? result.submissions : [];
+    if (submissions.length === 0) {
+      list.replaceChildren(el('li', 'data-empty', 'پرونده‌ای در این وضعیت نیست.'));
+      return;
+    }
+    list.replaceChildren(...submissions.map((submission) => {
+      const row = el('li');
+      const main = el('div', 'data-main');
+      const title = el('strong', null, `پرونده #${submission.publicCaseNumber ?? '—'}`);
+      main.append(title, el('span', 'data-meta',
+        `${STATE_LABELS[submission.state] ?? submission.state} · ${submission.contentKind ?? '—'} · ${new Date(submission.createdAt).toLocaleString('fa-IR')}`));
+      const actions = el('div', 'data-actions');
+      const chip = el('span', `state-chip is-${submission.state}`, STATE_LABELS[submission.state] ?? submission.state);
+      actions.append(chip);
+      if (submission.state === 'pending_review') {
+        const approve = el('button', 'button button-primary button-compact', 'تأیید');
+        approve.type = 'button';
+        approve.addEventListener('click', () => decideOnSubmission(submission, 'approve'));
+        const reject = el('button', 'button button-outline button-danger button-compact', 'رد');
+        reject.type = 'button';
+        reject.addEventListener('click', () => decideOnSubmission(submission, 'reject'));
+        actions.append(approve, reject);
+      }
+      row.append(main, actions);
+      return row;
+    }));
+  } catch (error) {
+    listFailure(list, error);
+  }
+}
+
+async function decideOnSubmission(submission, decision) {
+  const label = decision === 'approve' ? 'تأیید' : 'رد';
+  if (!window.confirm(`پرونده #${submission.publicCaseNumber ?? ''} ${label} شود؟`)) return;
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/submission-decision', {
+      method: 'POST',
+      body: {
+        submissionId: submission.id,
+        decision,
+        expectedVersion: submission.version,
+      },
+    });
+    showToast(decision === 'approve'
+      ? 'پرونده تأیید و در صف انتشار قرار گرفت.'
+      : 'پرونده رد شد.');
+    await refreshSubmissions();
+  } catch (error) {
+    showToast(describeError(error), true);
+    if (error.code === 'VERSION_CONFLICT') await refreshSubmissions();
+  }
+}
+
+async function refreshTelegramAdmins() {
+  const list = document.getElementById('telegram-admins-list');
+  try {
+    const result = await api('/api/admin/telegram-admins');
+    const admins = Array.isArray(result.admins) ? result.admins : [];
+    if (admins.length === 0) {
+      list.replaceChildren(el('li', 'data-empty', 'هنوز مدیر تلگرامی ثبت نشده است.'));
+      return;
+    }
+    list.replaceChildren(...admins.map((admin) => {
+      const row = el('li');
+      const main = el('div', 'data-main');
+      main.append(
+        el('strong', null, admin.displayName || `کاربر ${admin.telegramUserId}`),
+        el('span', 'data-meta', `شناسه: ${admin.telegramUserId} · ${admin.active ? 'فعال' : 'غیرفعال'}`),
+      );
+      const remove = el('button', 'button button-outline button-danger button-compact', 'حذف');
+      remove.type = 'button';
+      remove.addEventListener('click', async () => {
+        if (!window.confirm(`مدیر ${admin.telegramUserId} حذف شود؟`)) return;
+        try {
+          await ensureFreshStepUp();
+          await api(`/api/admin/telegram-admins/${admin.telegramUserId}`, { method: 'DELETE' });
+          showToast('مدیر حذف شد.');
+          await refreshTelegramAdmins();
+        } catch (error) {
+          showToast(describeError(error), true);
+        }
+      });
+      row.append(main, remove);
+      return row;
+    }));
+  } catch (error) {
+    listFailure(list, error);
+  }
+}
+
+function setOwnerLoginPhase(phase) {
+  document.getElementById('owner-qr').hidden = phase !== 'qr';
+  document.getElementById('owner-login-form').hidden = phase === 'qr' || phase === 'unconfigured';
+  document.getElementById('owner-cancel-login').hidden = phase !== 'qr';
+}
+
+async function refreshOwnerSession() {
+  const pill = document.getElementById('owner-session-status');
+  try {
+    const result = await api('/api/admin/owner-session');
+    const session = result.ownerSession ?? {};
+    const connected = session.connected === true;
+    pill.className = `status-pill ${connected ? 'status-live' : 'status-neutral'}`;
+    pill.querySelector('span:last-child').textContent = connected ? 'متصل' : 'قطع است';
+    document.getElementById('owner-user-id').textContent = session.ownerUserId ?? '—';
+    document.getElementById('owner-connected-at').textContent = session.connectedAt
+      ? new Date(session.connectedAt).toLocaleString('fa-IR') : '—';
+    document.getElementById('owner-disconnect').hidden = !connected;
+    const hint = document.getElementById('owner-control-hint');
+    if (connected) {
+      stopOwnerQrPoll();
+      hint.textContent = '';
+      setOwnerLoginPhase('idle');
+    } else if (session.loginConfigured === false) {
+      hint.textContent = 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID/HASH معتبر در Vercel تنظیم کنید.';
+      setOwnerLoginPhase('unconfigured');
+    } else if (!ownerQrPollTimer) {
+      hint.textContent = 'برای ورود، کد QR را بسازید و با تلفن اصلی اسکن کنید.';
+      setOwnerLoginPhase('idle');
+    }
+  } catch (error) {
+    pill.className = 'status-pill status-error';
+    pill.querySelector('span:last-child').textContent = 'قابل‌خواندن نیست';
+    document.getElementById('owner-control-hint').textContent = describeError(error);
+  }
+}
+
+document.getElementById('destination-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = document.getElementById('save-destination');
+  setBusy(button, true, 'در حال بررسی…');
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/destinations', {
+      method: 'POST',
+      body: {
+        environment: document.getElementById('destination-environment').value,
+        purpose: document.getElementById('destination-purpose').value,
+        chatId: document.getElementById('destination-chat-id').value.trim(),
+      },
+    });
+    document.getElementById('destination-chat-id').value = '';
+    showToast('مقصد بررسی و ذخیره شد.');
+    await refreshDestinations();
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'بررسی و ذخیرهٔ مقصد');
+  }
+});
+
+document.getElementById('telegram-admin-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = document.getElementById('save-telegram-admin');
+  setBusy(button, true, 'در حال ذخیره…');
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/telegram-admins', {
+      method: 'POST',
+      body: {
+        telegramUserId: document.getElementById('admin-telegram-user-id').value.trim(),
+        displayName: document.getElementById('admin-display-name').value.trim() || undefined,
+      },
+    });
+    document.getElementById('admin-telegram-user-id').value = '';
+    document.getElementById('admin-display-name').value = '';
+    showToast('مدیر تلگرام ثبت شد.');
+    await refreshTelegramAdmins();
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'افزودن مدیر');
+  }
+});
+
+let ownerQrPollTimer = null;
+
+function stopOwnerQrPoll() {
+  if (ownerQrPollTimer) {
+    clearInterval(ownerQrPollTimer);
+    ownerQrPollTimer = null;
+  }
+}
+
+async function pollOwnerQr() {
+  try {
+    const result = await api('/api/admin/owner-session/qr/poll', { method: 'POST', body: {} });
+    const login = result.login ?? {};
+    if (login.status === 'connected') {
+      stopOwnerQrPoll();
+      showToast(`نشست Owner وصل شد (شناسه ${login.ownerUserId}).`);
+      document.getElementById('owner-control-hint').textContent = '';
+      await refreshOwnerSession();
+      return;
+    }
+    if (login.status === 'waiting') {
+      if (login.qrDataUrl) document.getElementById('owner-qr-image').src = login.qrDataUrl;
+      return;
+    }
+    stopOwnerQrPoll();
+  } catch (error) {
+    stopOwnerQrPoll();
+    setOwnerLoginPhase('idle');
+    showToast(describeError(error), true);
+    await refreshOwnerSession().catch(() => {});
+  }
+}
+
+document.getElementById('owner-login-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = document.getElementById('owner-start-login');
+  setBusy(button, true, 'در حال ساخت کد…');
+  try {
+    const result = await api('/api/admin/owner-session/qr/start', { method: 'POST', body: {} });
+    const login = result.login ?? {};
+    if (login.status === 'connected') {
+      showToast(`نشست Owner وصل شد (شناسه ${login.ownerUserId}).`);
+      await refreshOwnerSession();
+      return;
+    }
+    document.getElementById('owner-qr-image').src = login.qrDataUrl;
+    setOwnerLoginPhase('qr');
+    document.getElementById('owner-control-hint').textContent = '';
+    stopOwnerQrPoll();
+    ownerQrPollTimer = setInterval(() => { void pollOwnerQr(); }, 2500);
+    showToast('کد QR ساخته شد؛ با تلفن اصلی اسکن کنید.');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'نمایش کد QR ورود');
+  }
+});
+
+document.getElementById('owner-cancel-login').addEventListener('click', async () => {
+  stopOwnerQrPoll();
+  try {
+    await api('/api/admin/owner-session/cancel', { method: 'POST', body: {} });
+    showToast('ورود Owner لغو شد.');
+  } catch (error) {
+    showToast(describeError(error), true);
+  }
+  await refreshOwnerSession();
+});
+
+document.getElementById('owner-disconnect').addEventListener('click', async (event) => {
+  if (!window.confirm('نشست Owner قطع و در تلگرام ابطال شود؟ انتشار تا ورود دوباره غیرفعال می‌شود.')) return;
+  stopOwnerQrPoll();
+  const button = event.currentTarget;
+  setBusy(button, true, 'در حال قطع…');
+  try {
+    await ensureFreshStepUp();
+    const result = await api('/api/admin/owner-session/disconnect', { method: 'POST', body: {} });
+    showToast(result.revoked ? 'نشست قطع و ابطال شد.' : 'نشست قطع شد (ابطال سمت تلگرام انجام نشد).');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'قطع و ابطال نشست');
+  }
+  await refreshOwnerSession();
+});
+
+document.getElementById('refresh-destinations').addEventListener('click', refreshDestinations);
+document.getElementById('refresh-submissions').addEventListener('click', refreshSubmissions);
+document.getElementById('refresh-admins').addEventListener('click', refreshTelegramAdmins);
+document.getElementById('submission-filter').addEventListener('change', refreshSubmissions);
+
+async function refreshOperations() {
+  await Promise.all([
+    refreshDestinations().catch(() => {}),
+    refreshSubmissions().catch(() => {}),
+    refreshTelegramAdmins().catch(() => {}),
+    refreshOwnerSession().catch(() => {}),
+  ]);
+}
+
 (async function boot() {
   setConnectionState('offline', 'در حال بررسی امن');
   try {
     const session = await api('/api/auth/session');
     renderSession(session);
     await loadBootstrapStatus();
-    if (session.stage === 'authenticated') await refreshBotStatus();
+    if (session.stage === 'authenticated') {
+      await refreshBotStatus();
+      await refreshOperations();
+    }
   } catch (error) {
     setConnectionState('error', 'سرور آماده نیست');
     showNotice(serverNotice, describeError(error), 'error');

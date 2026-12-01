@@ -144,6 +144,13 @@
               <p class="fine-print">پس از ارسال، فیلد فوراً پاک می‌شود. توکن را در گفتگو یا فایل متنی قرار ندهید.</p>
             </form>
             <div class="panel-actions"><button class="button button-outline button-danger" id="disconnect-token" type="button" hidden>قطع اتصال بات</button><span class="stepup-status" id="stepup-status"></span></div>
+            <div class="webhook-row">
+              <div><span>دریافت پیام (Webhook)</span><strong id="webhook-status">در حال بررسی</strong></div>
+              <div class="panel-actions">
+                <button class="button button-outline button-compact" id="enable-webhook" type="button" hidden>فعال‌سازی Webhook</button>
+                <button class="button button-outline button-quiet button-compact" id="disable-webhook" type="button" hidden>غیرفعال‌سازی Webhook</button>
+              </div>
+            </div>
           </section>
 
           <aside class="panel-card security-card" aria-labelledby="security-card-title">
@@ -163,6 +170,92 @@
         <section class="panel-card notice-card" aria-label="نکتهٔ امنیتی">
           <span class="notice-shield" aria-hidden="true">i</span>
           <div><strong>تغییر حساس؟</strong><p>تعویض یا قطع توکن به تأیید دوبارهٔ Passkey نیاز دارد. در صورت فراموشی، از مسیر recovery سازمانی استفاده کنید؛ reset خودکار یا لینک ایمیلی فعال نیست.</p></div>
+        </section>
+
+        <div class="dashboard-grid ops-grid">
+          <section class="panel-card" aria-labelledby="destinations-title">
+            <div class="panel-card-head">
+              <div><p class="card-kicker">مسیرها</p><h2 id="destinations-title">مقاصد ارسال</h2></div>
+              <button class="text-button" id="refresh-destinations" type="button">بازخوانی</button>
+            </div>
+            <p class="integration-copy">مقصد «ارسال» همان کانال انتشار است؛ اتصال با getChat و عضویت بات بررسی و سپس ذخیره می‌شود.</p>
+            <ul class="data-list" id="destinations-list"><li class="data-empty">در حال بارگذاری…</li></ul>
+            <form class="inline-form" id="destination-form" autocomplete="off">
+              <label class="field"><span>محیط</span>
+                <select id="destination-environment" required>
+                  <option value="staging">staging (آزمایشی)</option>
+                  <option value="production">production (اصلی)</option>
+                </select>
+              </label>
+              <label class="field"><span>نقش</span>
+                <select id="destination-purpose" required>
+                  <option value="moderation">moderation (بازبینی)</option>
+                  <option value="publish">publish (انتشار)</option>
+                </select>
+              </label>
+              <label class="field"><span>شناسهٔ چت (chat id)</span>
+                <input id="destination-chat-id" inputmode="numeric" dir="ltr" placeholder="-100…" required maxlength="32">
+              </label>
+              <button class="button button-primary" id="save-destination" type="submit">بررسی و ذخیرهٔ مقصد</button>
+            </form>
+          </section>
+
+          <section class="panel-card" aria-labelledby="owner-session-title">
+            <div class="panel-card-head">
+              <div><p class="card-kicker">انتشار MTProto</p><h2 id="owner-session-title">نشست مالک (Owner)</h2></div>
+              <span class="status-pill status-neutral" id="owner-session-status"><span class="status-dot"></span><span>در حال بررسی</span></span>
+            </div>
+            <p class="integration-copy">برای انتشار روی کانال، نشست MTProto حساب مالک لازم است. ورود با اسکن QR از تلفنِ اصلیِ شما انجام می‌شود (بدون کد پیامکی و بدون ثبت API در تلگرام)؛ رشتهٔ نشست فقط در Vault نگه‌داری می‌شود و هرگز به مرورگر یا پایگاه‌داده برنمی‌گردد.</p>
+            <div class="integration-meta">
+              <div><span>شناسهٔ مالک</span><strong id="owner-user-id">—</strong></div>
+              <div><span>آخرین اتصال</span><strong id="owner-connected-at">—</strong></div>
+            </div>
+            <form class="inline-form" id="owner-login-form" autocomplete="off">
+              <button class="button button-primary" id="owner-start-login" type="submit">نمایش کد QR ورود</button>
+            </form>
+            <div class="owner-qr" id="owner-qr" hidden>
+              <img id="owner-qr-image" alt="کد QR ورود مالک" width="240" height="240">
+              <p class="fine-print" id="owner-qr-hint">با تلفن اصلیِ تلگرام، این کد را با دوربین اسکن کنید تا نشست ساخته شود. کد هر چند ثانیه تازه می‌شود؛ صفحه را باز نگه دارید.</p>
+            </div>
+            <div class="panel-actions">
+              <button class="button button-outline button-quiet" id="owner-cancel-login" type="button" hidden>لغو ورود</button>
+              <button class="button button-outline button-danger" id="owner-disconnect" type="button" hidden>قطع و ابطال نشست</button>
+            </div>
+            <p class="fine-print" id="owner-control-hint"></p>
+          </section>
+        </div>
+
+        <section class="panel-card" aria-labelledby="queue-title">
+          <div class="panel-card-head">
+            <div><p class="card-kicker">بازبینی</p><h2 id="queue-title">صف پرونده‌ها</h2></div>
+            <div class="queue-controls">
+              <select id="submission-filter" aria-label="فیلتر وضعیت">
+                <option value="all">همه</option>
+                <option value="pending_review">در انتظار</option>
+                <option value="approved">تأییدشده</option>
+                <option value="published">منتشرشده</option>
+                <option value="rejected">ردشده</option>
+                <option value="publish_uncertain">نامطمئن</option>
+              </select>
+              <button class="text-button" id="refresh-submissions" type="button">بازخوانی</button>
+              <button class="text-button" id="drain-queue" type="button">تخلیهٔ صف</button>
+            </div>
+          </div>
+          <ul class="data-list" id="submissions-list"><li class="data-empty">در حال بارگذاری…</li></ul>
+        </section>
+
+        <section class="panel-card" aria-labelledby="admins-title">
+          <div class="panel-card-head">
+            <div><p class="card-kicker">دسترسی ربات</p><h2 id="admins-title">مدیران تلگرام</h2></div>
+            <button class="text-button" id="refresh-admins" type="button">بازخوانی</button>
+          </div>
+          <p class="integration-copy">فقط شناسه‌های این فهرست می‌توانند از داخل تلگرام تصمیم بگیرند؛ دکمه‌های ربات برای بقیه پاسخ رد می‌دهند.</p>
+          <ul class="data-list" id="telegram-admins-list"><li class="data-empty">در حال بارگذاری…</li></ul>
+          <form class="inline-form" id="telegram-admin-form" autocomplete="off">
+            <label class="field"><span>شناسهٔ کاربر تلگرام</span><input id="admin-telegram-user-id" dir="ltr" inputmode="numeric" required maxlength="24"></label>
+            <label class="field"><span>نام نمایشی (اختیاری)</span><input id="admin-display-name" maxlength="64"></label>
+            <button class="button button-primary" id="save-telegram-admin" type="submit">افزودن مدیر</button>
+          </form>
         </section>
       </section>
     </main>

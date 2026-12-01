@@ -5,6 +5,9 @@ const ENVIRONMENTS = new Set(['staging', 'production']);
 const SEND_AS_MAX_AGE_MS = 60 * 1000;
 const FUTURE_CLOCK_SKEW_MS = 30 * 1000;
 
+/** Raised when the transport result of a publish cannot be proven either way. */
+export const PUBLISH_UNCERTAIN = 'PUBLISH_UNCERTAIN';
+
 function refuse(code, status = 409) {
   throw new ApplicationError(code, status);
 }
@@ -43,7 +46,10 @@ export function buildPublishCommand({
 }) {
   const nowMs = now instanceof Date ? now.getTime() : now;
   if (!Number.isFinite(nowMs)) refuse('INVALID_CLOCK', 500);
-  if (!submission || submission.state !== 'approved') refuse('SUBMISSION_NOT_APPROVED');
+  // `publishing` is the approved state once the single-writer has claimed it.
+  if (!submission || !['approved', 'publishing'].includes(submission.state)) {
+    refuse('SUBMISSION_NOT_APPROVED');
+  }
   if (!destination || destination.purpose !== 'publish' || destination.chatType !== 'channel'
       || !ENVIRONMENTS.has(destination.environment)) {
     refuse('CHANNEL_DESTINATION_REQUIRED');

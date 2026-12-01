@@ -6,7 +6,8 @@ import { ingestTelegramUpdate } from '../src/services/telegram-update-ingestion.
 const SECRET = 'test_webhook_secret_1234567890';
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const actor = Object.freeze({
-  id: 'admin-1',
+  adminId: '123e4567-e89b-42d3-a456-426614174000',
+  authLevel: 'full',
   role: 'superadmin',
   active: true,
   stepUpVerifiedAt: new Date(NOW - 30_000).toISOString(),
@@ -86,7 +87,26 @@ test('destination service verifies with Telegram then writes binding and audit a
   ]);
   assert.equal(calls.destinations.length, 1);
   assert.equal(calls.audits.length, 1);
+  assert.equal(result.changedBy, actor.adminId);
+  assert.equal(calls.audits[0].actorAdminId, actor.adminId);
   assert.equal(calls.audits[0].metadata.chatId, '-100123');
+});
+
+test('destination service rejects incomplete sessions before database or Telegram access', async () => {
+  for (const invalidActor of [
+    { ...actor, adminId: undefined, id: actor.adminId },
+    { ...actor, adminId: 'not-a-uuid' },
+    { ...actor, authLevel: 'enrollment' },
+  ]) {
+    const { repository, calls } = createDestinationRepository();
+    const telegram = createTelegramStub();
+    await assert.rejects(configureDestination({
+      actor: invalidActor, environment: 'staging', purpose: 'publish', chatId: '-100123',
+      expectedBotUserId: '12345', telegram, repository, now: () => new Date(NOW),
+    }), { code: 'ADMIN_FORBIDDEN' });
+    assert.equal(calls.reads, 0);
+    assert.equal(telegram.calls.length, 0);
+  }
 });
 
 test('destination service refuses before lookup for missing or stale step-up', async () => {

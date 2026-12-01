@@ -106,3 +106,28 @@ test('Telegram timeout is bounded and reported without request details', async (
 test('invalid bot token is rejected before any network request', () => {
   assert.throws(() => new TelegramBotApi({ token: 'https://evil.example/bot' }), { code: 'BOT_TOKEN_INVALID' });
 });
+
+test('menu methods use bounded fixed Bot API calls and verify returned message identity', async () => {
+  const calls = [];
+  const api = new TelegramBotApi({ token: TOKEN, fetchImpl: async (url, options) => {
+    calls.push({ path: new URL(url).pathname.split('/').pop(), body: JSON.parse(options.body) });
+    const result = calls.at(-1).path === 'answerCallbackQuery' ? true : { message_id: 42, chat: { id: 123 } };
+    return jsonResponse({ ok: true, result });
+  } });
+  const buttons = [[{ text: 'ادامه', callbackData: 'consent:accept' }]];
+  assert.deepEqual(await api.sendMenu({ chatId: '123', text: 'خوش آمدید', buttons }), { chatId: '123', messageId: '42' });
+  assert.deepEqual(await api.editMenu({ chatId: '123', messageId: 42, text: 'راهنما', buttons }), { chatId: '123', messageId: '42' });
+  await api.answerCallback('callback-1');
+  assert.deepEqual(calls.map(c => c.path), ['sendMessage', 'editMessageText', 'answerCallbackQuery']);
+  assert.deepEqual(calls[0].body.reply_markup.inline_keyboard[0][0], { text: 'ادامه', callback_data: 'consent:accept' });
+  await assert.rejects(api.sendMenu({ chatId: '123', text: '', buttons }), { code: 'MESSAGE_TEXT_INVALID' });
+  await assert.rejects(api.sendMenu({ chatId: '123', text: 'ok', buttons: [[{ text: 'x', callbackData: 'x'.repeat(65) }]] }), { code: 'KEYBOARD_INVALID' });
+  await assert.rejects(api.editMenu({ chatId: '123', messageId: 0, text: 'ok' }), { code: 'MESSAGE_ID_INVALID' });
+  assert.equal(calls.length, 3);
+});
+
+test('menu methods reject a response belonging to a different chat or message', async () => {
+  const api = new TelegramBotApi({ token: TOKEN, fetchImpl: async () => jsonResponse({ ok: true, result: { message_id: 41, chat: { id: 999 } } }) });
+  await assert.rejects(api.sendMenu({ chatId: '123', text: 'hello' }), { code: 'TELEGRAM_RESPONSE_INVALID' });
+  await assert.rejects(api.editMenu({ chatId: '123', messageId: 42, text: 'hello' }), { code: 'TELEGRAM_RESPONSE_INVALID' });
+});

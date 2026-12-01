@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
 import { runCoreMigration, runRuntimeRoleMigration } from '../db/migrate.mjs';
 import { configureDestination } from '../src/services/destination-service.mjs';
+import { decideSubmissionForPanel } from '../src/services/submission-decision-service.mjs';
 import { ingestTelegramUpdate } from '../src/services/telegram-update-ingestion.mjs';
 import { PostgresRepository } from '../src/repositories/postgres-repository.mjs';
 import { createTelegramWebhookSecret } from '../src/security/webhook-secret.mjs';
@@ -321,7 +322,8 @@ test('full migration and repository contracts work against an isolated PostgreSQ
     assert.deepEqual(afterOutOfOrderUpdate.evidenceUpdateTypes, ['channel_post', 'my_chat_member']);
 
     const actor = {
-      id: account.id,
+      adminId: account.id,
+      authLevel: 'full',
       role: 'superadmin',
       active: true,
       stepUpVerifiedAt: NOW.toISOString(),
@@ -370,6 +372,30 @@ test('full migration and repository contracts work against an isolated PostgreSQ
     assert.ok(bootstrapAudit);
     assert.deepEqual(destinationAudit.metadata, { chatId: '-1001234567890', chatType: 'channel' });
     assert.equal(bootstrapAudit.actor_admin_id, null);
+
+    // Real PostgreSQL transaction: one decision creates exactly one durable intent;
+    // a conflicting intent must roll back the submission transition and audit.
+    const ids = ['123e4567-e89b-42d3-a456-426614174001', '123e4567-e89b-42d3-a456-426614174002', '123e4567-e89b-42d3-a456-426614174003'];
+    for (const id of ids) {
+      await db.query(`insert into app_private.submissions
+        (id, source_user_id, source_chat_id, source_message_ids, staging_chat_id, staging_message_ids)
+        values ($1::uuid, 10, 10, array[11]::bigint[], -100123, array[12]::bigint[])`, [id]);
+    }
+    const decisionArgs = { actor, repository, now: () => NOW, expectedVersion: 0 };
+    assert.deepEqual(await decideSubmissionForPanel({ ...decisionArgs, submissionId: ids[0], decision: 'approve' }),
+      { id: ids[0], state: 'approved', version: 1 });
+    await assert.rejects(decideSubmissionForPanel({ ...decisionArgs, submissionId: ids[0], decision: 'approve' }),
+      { code: 'SUBMISSION_STATE_CONFLICT' });
+    await decideSubmissionForPanel({ ...decisionArgs, submissionId: ids[1], decision: 'reject' });
+    const jobs = await db.query("select dedupe_key, payload from app_private.outbox_jobs where job_type = 'publish'");
+    assert.equal(jobs.rowCount, 1);
+    assert.deepEqual(jobs.rows[0].payload, { submissionId: ids[0] });
+    await db.query("insert into app_private.outbox_jobs (dedupe_key, job_type, payload) values ($1, 'publish', '{}'::jsonb)", [`publish:${ids[2]}`]);
+    await assert.rejects(decideSubmissionForPanel({ ...decisionArgs, submissionId: ids[2], decision: 'approve' }));
+    const rolledBackSubmission = await db.query('select state, version from app_private.submissions where id = $1::uuid', [ids[2]]);
+    assert.deepEqual(rolledBackSubmission.rows[0], { state: 'pending_review', version: 0 });
+    const decisionAudit = await db.query("select action from app_private.audit_events where resource_type = 'submission'");
+    assert.deepEqual(decisionAudit.rows.map(row => row.action).sort(), ['submission.approve', 'submission.reject']);
 
     const storedUpdate = await db.query(`
       select update_type, payload_sha256, processed_at

@@ -23,8 +23,15 @@ export async function configureDestination({
     throw new ApplicationError('DESTINATION_STORAGE_UNAVAILABLE', 503);
   }
 
+  // The authenticated session uses adminId; never accept a caller-supplied
+  // legacy `id` in its place. The domain policy uses an actor with an `id`.
+  if (actor?.authLevel !== 'full' || typeof actor.adminId !== 'string'
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(actor.adminId)) {
+    throw new ApplicationError('ADMIN_FORBIDDEN', 403);
+  }
+  const policyActor = { ...actor, id: actor.adminId };
   const requestStartedAt = now();
-  assertRecentDestinationStepUp(actor, requestStartedAt);
+  assertRecentDestinationStepUp(policyActor, requestStartedAt);
 
   const normalizedId = normalizeTelegramId(chatId);
   const initialRecord = await repository.getKnownChat(normalizedId);
@@ -37,7 +44,7 @@ export async function configureDestination({
   ]);
   const verifiedAt = now();
   const selection = validateDestinationSelection({
-    actor,
+    actor: policyActor,
     environment,
     purpose,
     chatId: normalizedId,
@@ -59,7 +66,7 @@ export async function configureDestination({
 
     await transaction.upsertDestination(selection);
     await transaction.appendAudit({
-      actorAdminId: actor.id,
+      actorAdminId: actor.adminId,
       action: 'destination.configure',
       resourceType: 'destination',
       resourceId: `${environment}:${purpose}`,

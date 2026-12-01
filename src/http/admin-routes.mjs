@@ -1,4 +1,5 @@
 import { ApplicationError } from '../domain/errors.mjs';
+import { decideSubmissionForPanel } from '../services/submission-decision-service.mjs';
 import {
   ensureOriginHeader,
   getClientKey,
@@ -42,7 +43,7 @@ export function createAdminHandler({ authService, botIntegrationService, reposit
     const method = req.method ?? 'GET';
     const route = pathname.slice('/api/admin'.length);
     try {
-      if (route !== '/bot-token' && route !== '/bot-token/disconnect') {
+      if (route !== '/bot-token' && route !== '/bot-token/disconnect' && route !== '/submission-decision') {
         req.resume?.();
         send(res, 404, { error: 'NOT_FOUND' });
         return;
@@ -71,6 +72,15 @@ export function createAdminHandler({ authService, botIntegrationService, reposit
       ensureOriginHeader(req);
       verifyCsrf(req, bound.session, config);
       await authService.requireFreshStepUp(full.session);
+      if (route === '/submission-decision') {
+        const body = await readJsonBody(req);
+        const result = await decideSubmissionForPanel({
+          actor: full.session, submissionId: body.submissionId, decision: body.decision,
+          expectedVersion: body.expectedVersion, repository,
+        });
+        send(res, 200, { ok: true, submission: result });
+        return;
+      }
       if (route === '/bot-token/disconnect') {
         const status = await botIntegrationService.disconnect({ actor: full.session });
         send(res, 200, { ok: true, ...status });

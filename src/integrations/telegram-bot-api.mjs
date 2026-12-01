@@ -43,6 +43,47 @@ function toUserId(value) {
   }
 }
 
+function menuText(text) {
+  if (typeof text !== 'string' || text.length < 1 || text.length > 4096) {
+    throw new ApplicationError('MESSAGE_TEXT_INVALID', 400);
+  }
+  return text;
+}
+
+function menuKeyboard(rows) {
+  if (!Array.isArray(rows) || rows.length > 10) throw new ApplicationError('KEYBOARD_INVALID', 400);
+  return { inline_keyboard: rows.map((row) => {
+    if (!Array.isArray(row) || row.length < 1 || row.length > 8) throw new ApplicationError('KEYBOARD_INVALID', 400);
+    return row.map((button) => {
+      if (!button || typeof button.text !== 'string' || button.text.length < 1 || button.text.length > 64
+          || typeof button.callbackData !== 'string' || Buffer.byteLength(button.callbackData, 'utf8') < 1
+          || Buffer.byteLength(button.callbackData, 'utf8') > 64) {
+        throw new ApplicationError('KEYBOARD_INVALID', 400);
+      }
+      return { text: button.text, callback_data: button.callbackData };
+    });
+  }) };
+}
+
+function messageId(value) {
+  try {
+    const id = Number(normalizePositiveTelegramId(value));
+    if (!Number.isSafeInteger(id)) throw new Error();
+    return id;
+  } catch {
+    throw new ApplicationError('MESSAGE_ID_INVALID', 400);
+  }
+}
+
+function sentMessage(result, chatId) {
+  try {
+    if (toChatId(result?.chat?.id) !== chatId) throw new Error();
+    return Object.freeze({ chatId, messageId: String(messageId(result?.message_id)) });
+  } catch {
+    throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+  }
+}
+
 function safeRetryAfter(value) {
   return Number.isSafeInteger(value) && value >= 0 && value <= 86_400 ? value : null;
 }
@@ -157,6 +198,35 @@ export class TelegramBotApi {
       chat_id: toChatId(chatId),
       user_id: toUserId(userId),
     }));
+  }
+
+  // Callers must persist intent before dispatch and handle ambiguous timeouts;
+  // these operations are not automatically retried or wired to the webhook.
+  async sendMenu({ chatId, text, buttons = [] }) {
+    const chat = toChatId(chatId);
+    const result = await this.#request('sendMessage', {
+      chat_id: chat, text: menuText(text), reply_markup: menuKeyboard(buttons),
+    });
+    return sentMessage(result, chat);
+  }
+
+  async editMenu({ chatId, messageId: id, text, buttons = [] }) {
+    const chat = toChatId(chatId);
+    const msg = messageId(id);
+    const result = await this.#request('editMessageText', {
+      chat_id: chat, message_id: msg, text: menuText(text), reply_markup: menuKeyboard(buttons),
+    });
+    const response = sentMessage(result, chat);
+    if (response.messageId !== String(msg)) throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+    return response;
+  }
+
+  async answerCallback(callbackId) {
+    if (typeof callbackId !== 'string' || callbackId.length < 1 || callbackId.length > 256) {
+      throw new ApplicationError('CALLBACK_ID_INVALID', 400);
+    }
+    const result = await this.#request('answerCallbackQuery', { callback_query_id: callbackId });
+    if (result !== true) throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
   }
 
   async #request(method, payload) {

@@ -28,6 +28,11 @@ test('admin bot-token routes enforce session, CSRF and step-up and never return 
     async getAdminSession(receivedHash) {
       return receivedHash.equals(sessionHash) ? session : null;
     },
+    async transaction(work) {
+      return work({ async decideSubmissionAndQueue(input) {
+        return { id: input.submissionId, state: input.decision === 'approve' ? 'approved' : 'rejected', version: input.expectedVersion + 1 };
+      } });
+    },
   };
   const authService = {
     async requireFullSession(token) {
@@ -95,4 +100,18 @@ test('admin bot-token routes enforce session, CSRF and step-up and never return 
   assert.equal(status.status, 200);
   assert.equal(status.json.configured, false);
   assert.match(status.headers['cache-control'], /no-store/);
+
+  const decisionBody = { submissionId: '123e4567-e89b-42d3-a456-426614174001', decision: 'approve', expectedVersion: 0 };
+  const deniedDecision = await invoke('POST', '/api/admin/submission-decision', {
+    headers: { origin: ORIGIN, cookie, 'content-type': 'application/json' }, body: decisionBody,
+  });
+  assert.equal(deniedDecision.status, 403);
+  const decision = await invoke('POST', '/api/admin/submission-decision', {
+    headers: { origin: ORIGIN, cookie, 'content-type': 'application/json', 'x-csrf-token': secrets.csrfToken }, body: decisionBody,
+  });
+  assert.equal(decision.status, 200);
+  assert.deepEqual(decision.json.submission, { id: decisionBody.submissionId, state: 'approved', version: 1 });
+  assert.equal(freshnessChecks, 2);
+  const getDecision = await invoke('GET', '/api/admin/submission-decision', { headers: { cookie } });
+  assert.equal(getDecision.status, 405);
 });

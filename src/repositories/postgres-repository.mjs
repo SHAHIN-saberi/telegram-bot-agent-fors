@@ -489,6 +489,40 @@ class PostgresTransaction {
     await this.#query('delete from app_private.auth_rate_limits where bucket_hash = $1', [bucket]);
   }
 
+  async decideSubmissionAndQueue({ submissionId, actorAdminId, decision, expectedVersion, decidedAt }) {
+    const id = requireAdminId(submissionId);
+    const adminId = requireAdminId(actorAdminId);
+    const timestamp = normalizeTimestamp(decidedAt);
+    if (!['approve', 'reject'].includes(decision) || !Number.isSafeInteger(expectedVersion)
+        || expectedVersion < 0 || expectedVersion >= 2147483647) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const state = decision === 'approve' ? 'approved' : 'rejected';
+    const result = await this.#query(`
+      update app_private.submissions
+      set state = $2, decision_by = $3::uuid, decided_at = $4::timestamptz,
+          updated_at = $4::timestamptz, version = version + 1
+      where id = $1::uuid and state = 'pending_review' and version = $5::integer
+      returning id::text, state, version
+    `, [id, state, adminId, timestamp, expectedVersion]);
+    if (result.rowCount !== 1) throw new ApplicationError('SUBMISSION_STATE_CONFLICT', 409);
+    if (decision === 'approve') {
+      // A duplicate key here is a conflict, not a success: roll back the decision.
+      await this.#query(`
+        insert into app_private.outbox_jobs (dedupe_key, job_type, payload, available_at)
+        values ($1, 'publish', jsonb_build_object('submissionId', $2::text), $3::timestamptz)
+      `, [`publish:${id}`, id, timestamp]);
+    }
+    await this.appendAudit({
+      actorAdminId: adminId,
+      action: `submission.${decision}`,
+      resourceType: 'submission',
+      resourceId: id,
+      metadata: { decision, version: Number(result.rows[0].version) },
+    });
+    return Object.freeze({ id, state, version: Number(result.rows[0].version) });
+  }
+
   async insertUpdateOnce({ updateId, updateType, payloadSha256, receivedAt }) {
     const id = normalizeTelegramId(updateId, { allowNegative: false });
     const timestamp = normalizeTimestamp(receivedAt);

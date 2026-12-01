@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101827">
+  <meta name="referrer" content="no-referrer">
+  <title>پنل عملیات تلگرام</title>
+  <meta name="description" content="پنل خصوصی و امن مدیریت اتصال Bot API تلگرام">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">رفتن به محتوای اصلی</a>
+  <div class="page-glow page-glow-one" aria-hidden="true"></div>
+  <div class="page-glow page-glow-two" aria-hidden="true"></div>
+
+  <div class="app-frame">
+    <header class="masthead">
+      <a class="brand" href="/" aria-label="خانهٔ پنل عملیات">
+        <span class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none"><path d="M16 3.5 28.5 10.7v10.6L16 28.5 3.5 21.3V10.7L16 3.5Z" stroke="currentColor" stroke-width="1.6"/><path d="m8.5 16.2 4.3 4.1 10.7-9.2" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="brand-copy"><strong>راهبر تلگرام</strong><small>پنل عملیات خصوصی</small></span>
+      </a>
+      <div class="masthead-status" id="connection-indicator"><span class="status-dot"></span><span id="connection-label">در حال بررسی امن</span></div>
+    </header>
+
+    <main id="main-content" tabindex="-1">
+      <section class="auth-layout" id="auth-screen" aria-labelledby="auth-title">
+        <div class="auth-intro">
+          <p class="eyebrow"><span class="eyebrow-mark"></span>دسترسی محدود · ثبت رویدادها</p>
+          <h1 id="auth-title">مدیریت تلگرام،<br><span>با کنترل کامل دسترسی.</span></h1>
+          <p class="intro-copy">ورود مدیر با رمز قوی و Passkey انجام می‌شود. توکن بات فقط در سرور اعتبارسنجی و در Vault نگه‌داری می‌شود؛ این صفحه آن را بازخوانی یا ذخیرهٔ مرورگری نمی‌کند.</p>
+          <div class="security-points">
+            <div><span class="point-icon" aria-hidden="true">✓</span><span><strong>بدون رمز در مرورگر</strong><small>نشست امن و محافظت CSRF</small></span></div>
+            <div><span class="point-icon" aria-hidden="true">⌁</span><span><strong>احراز هویت با Passkey</strong><small>تأیید دستگاه، نه فقط رمز</small></span></div>
+          </div>
+          <p class="intro-footnote"><span class="lock-mini" aria-hidden="true">●</span> هیچ‌وقت توکن BotFather یا رمز ورود Telegram را در گفتگو نفرستید.</p>
+        </div>
+
+        <div class="auth-card" aria-live="polite">
+          <div class="auth-card-top">
+            <span class="card-emblem" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2.5 20 5v6.2c0 5.2-3.4 8.9-8 10.8-4.6-1.9-8-5.6-8-10.8V5l8-2.5Z"/><path d="m8.5 12.2 2.3 2.3 4.8-5.1"/></svg></span>
+            <span class="auth-card-label">محیط مدیران</span>
+          </div>
+
+          <div class="notice notice-error" id="server-notice" role="alert" hidden></div>
+          <div class="notice notice-info" id="auth-notice" role="status" hidden></div>
+
+          <section id="login-view" hidden>
+            <p class="card-kicker">ورود امن</p>
+            <h2>خوش برگشتید</h2>
+            <p class="form-lede">نام کاربری و رمز پنل را وارد کنید؛ در مرحلهٔ بعد Passkey شما درخواست می‌شود.</p>
+            <form id="login-form" autocomplete="on">
+              <label class="field"><span>نام کاربری</span><input id="login-username" name="username" autocomplete="username" required minlength="3" maxlength="64" autocapitalize="none" spellcheck="false"></label>
+              <label class="field"><span>رمز پنل</span><input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
+              <button class="button button-primary button-block" type="submit"><span>ادامه با Passkey</span><span class="button-arrow" aria-hidden="true">←</span></button>
+            </form>
+            <div class="form-divider"><span>یا</span></div>
+            <button class="button button-quiet button-block" id="show-bootstrap" type="button" hidden>راه‌اندازی اولیهٔ مدیر</button>
+          </section>
+
+          <section id="bootstrap-view" hidden>
+            <p class="card-kicker">راه‌اندازی یک‌بارمصرف</p>
+            <h2>ایجاد مدیر اولیه</h2>
+            <p class="form-lede">فقط یک‌بار و فقط با Bootstrap Key ثبت‌شده در تنظیمات سرور. کلید در این مرورگر ذخیره نمی‌شود.</p>
+            <form id="bootstrap-form" autocomplete="off">
+              <label class="field"><span>Bootstrap Key</span><input id="bootstrap-key" name="bootstrap-key" type="password" autocomplete="off" required minlength="32" maxlength="256"></label>
+              <button class="button button-primary button-block" type="submit">ساخت اطلاعات اولیه</button>
+            </form>
+            <button class="text-button" id="back-to-login" type="button">بازگشت به ورود</button>
+          </section>
+
+          <section id="credential-reveal" class="reveal-card" hidden>
+            <span class="reveal-icon" aria-hidden="true">!</span>
+            <div><strong>این رمز فقط همین یک‌بار نمایش داده می‌شود.</strong><p>پیش از ادامه، اطلاعات را در password manager خود ذخیره کنید.</p></div>
+            <div class="reveal-value"><span>نام کاربری</span><code id="reveal-username" dir="ltr"></code></div>
+            <div class="reveal-value"><span>رمز موقت</span><code id="reveal-password" dir="ltr"></code></div>
+          </section>
+
+          <section id="rotate-view" hidden>
+            <p class="card-kicker">گام ۱ از ۳ · تغییر اجباری</p>
+            <h2>اطلاعات ورود را شخصی‌سازی کنید</h2>
+            <p class="form-lede">نام کاربری و یک رمز بلند و یکتا انتخاب کنید. رمز موقت دیگر قابل استفاده نخواهد بود.</p>
+            <form id="rotate-form" autocomplete="off">
+              <label class="field"><span>نام کاربری جدید</span><input id="new-username" name="username" autocomplete="username" required minlength="3" maxlength="64" autocapitalize="none" spellcheck="false"></label>
+              <label class="field"><span>رمز جدید <small>حداقل ۱۶ بایت</small></span><input id="new-password" name="password" type="password" autocomplete="new-password" required minlength="16" maxlength="1024"></label>
+              <label class="field"><span>تکرار رمز جدید</span><input id="confirm-password" name="confirm-password" type="password" autocomplete="new-password" required minlength="16" maxlength="1024"></label>
+              <button class="button button-primary button-block" type="submit">ذخیره و ادامه</button>
+            </form>
+          </section>
+
+          <section id="enroll-view" hidden>
+            <p class="card-kicker">گام ۲ از ۳ · ثبت Passkey</p>
+            <h2 id="enroll-title">ثبت Passkey اصلی</h2>
+            <p class="form-lede" id="enroll-description">برای ورود امن از اثر انگشت، تشخیص چهره یا کلید امنیتی خود استفاده کنید. مرورگر فقط credential عمومی را به سرور می‌فرستد.</p>
+            <div class="passkey-counter"><span class="counter-icon" aria-hidden="true">⌁</span><span id="passkey-count-label">دو Passkey جداگانه لازم است.</span></div>
+            <button class="button button-primary button-block" id="register-passkey" type="button">ثبت Passkey</button>
+            <p class="fine-print">برای بازیابی، Passkey دوم را روی دستگاه جدا یا Security Key مستقل ثبت کنید.</p>
+          </section>
+
+          <section id="verify-view" hidden>
+            <p class="card-kicker">گام ۲ از ۳ · تأیید Passkey</p>
+            <h2>تأیید هویت شما</h2>
+            <p class="form-lede">برای تکمیل ورود، Passkey ثبت‌شده را با همان دستگاه یا کلید امنیتی تأیید کنید.</p>
+            <button class="button button-primary button-block" id="verify-passkey" type="button">تأیید با Passkey</button>
+          </section>
+
+          <div class="auth-card-footer"><span>HTTPS · نشست HttpOnly · SameSite Strict</span><span class="footer-lock" aria-hidden="true">◆</span></div>
+        </div>
+      </section>
+
+      <section class="dashboard" id="admin-screen" hidden aria-labelledby="dashboard-title">
+        <div class="dashboard-header">
+          <div>
+            <p class="eyebrow"><span class="eyebrow-mark"></span>پنل عملیات · دسترسی تأییدشده</p>
+            <h1 id="dashboard-title">سلام، <span id="admin-name">مدیر</span></h1>
+            <p class="dashboard-lede">اتصال Bot API را از اینجا مدیریت کنید. هیچ پیام یا توکنی از این صفحه در تاریخچهٔ مرورگر ذخیره نمی‌شود.</p>
+          </div>
+          <div class="account-controls">
+            <div class="account-chip"><span class="account-avatar" id="avatar-letter">م</span><span><strong id="account-name">مدیر</strong><small>مدیر ارشد</small></span></div>
+            <button class="button button-outline button-compact" id="logout-button" type="button">خروج امن</button>
+          </div>
+        </div>
+
+        <div class="dashboard-grid">
+          <section class="panel-card integration-card" aria-labelledby="bot-title">
+            <div class="panel-card-head">
+              <div class="integration-heading">
+                <span class="integration-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M21 3 3.5 9.7c-1.2.5-1.1 2 .1 2.4l4.4 1.4 1.4 4.4c.4 1.2 1.9 1.3 2.4.1L21 5.5c.5-1.3-.7-2.9-2-2.5Z"/><path d="m8 13.3 7.1-7.1"/></svg></span>
+                <div><p class="card-kicker">اتصال اصلی</p><h2 id="bot-title">بات تلگرام</h2></div>
+              </div>
+              <span class="status-pill status-neutral" id="bot-status"><span class="status-dot"></span><span>در حال بررسی</span></span>
+            </div>
+            <p class="integration-copy">توکن با `getMe` سمت سرور بررسی می‌شود و پس از تأیید در Supabase Vault ذخیره می‌شود. مقدار آن هیچ‌گاه دوباره به مرورگر بازگردانده نمی‌شود.</p>
+            <div class="integration-meta">
+              <div><span>حساب بات</span><strong id="bot-username">تنظیم نشده</strong></div>
+              <div><span>محل نگه‌داری</span><strong>Vault سروری</strong></div>
+            </div>
+            <form class="token-form" id="token-form" autocomplete="off">
+              <label class="field" for="bot-token"><span>توکن BotFather</span></label>
+              <div class="token-input-row"><input id="bot-token" name="token" type="password" autocomplete="off" maxlength="300" spellcheck="false" placeholder="123456:…" required><button class="button button-primary" id="save-token" type="submit">بررسی و ذخیره</button></div>
+              <p class="fine-print">پس از ارسال، فیلد فوراً پاک می‌شود. توکن را در گفتگو یا فایل متنی قرار ندهید.</p>
+            </form>
+            <div class="panel-actions"><button class="button button-outline button-danger" id="disconnect-token" type="button" hidden>قطع اتصال بات</button><span class="stepup-status" id="stepup-status"></span></div>
+          </section>
+
+          <aside class="panel-card security-card" aria-labelledby="security-card-title">
+            <div class="security-card-art" aria-hidden="true"><svg viewBox="0 0 64 64"><path d="M32 5 53 12v16c0 14-9 24-21 31C20 52 11 42 11 28V12l21-7Z"/><path d="m22 31 7 7 14-15"/></svg></div>
+            <p class="card-kicker">حالت امنیت</p>
+            <h2 id="security-card-title">دسترسی محدود و ثبت‌شده</h2>
+            <ul class="security-list">
+              <li><span>✓</span>نشست سروری با کوکی HttpOnly</li>
+              <li><span>✓</span>Passkey با تأیید کاربر</li>
+              <li><span>✓</span>توکن فقط در Vault</li>
+              <li><span>✓</span>تغییر اتصال با step-up</li>
+            </ul>
+            <button class="text-button" id="refresh-status" type="button">بازخوانی وضعیت اتصال</button>
+          </aside>
+        </div>
+
+        <section class="panel-card notice-card" aria-label="نکتهٔ امنیتی">
+          <span class="notice-shield" aria-hidden="true">i</span>
+          <div><strong>تغییر حساس؟</strong><p>تعویض یا قطع توکن به تأیید دوبارهٔ Passkey نیاز دارد. در صورت فراموشی، از مسیر recovery سازمانی استفاده کنید؛ reset خودکار یا لینک ایمیلی فعال نیست.</p></div>
+        </section>
+      </section>
+    </main>
+
+    <footer class="page-footer"><span>راهبر تلگرام · دسترسی خصوصی</span><span>هیچ دادهٔ محرمانه‌ای در مرورگر ذخیره نمی‌شود.</span></footer>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

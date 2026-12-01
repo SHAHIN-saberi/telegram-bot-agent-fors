@@ -6,6 +6,9 @@ import adminApi, { config as adminConfig } from '../api/admin/[...path].mjs';
 
 test('Vercel deployment pins Frankfurt and packages the Supabase TLS root CA with every function', async () => {
   const config = JSON.parse(await readFile(new URL('../vercel.json', import.meta.url), 'utf8'));
+  assert.ok(Object.hasOwn(config, 'framework'));
+  assert.equal(config.framework, null, 'disable Node framework auto-detection so api functions and static files are built');
+  assert.equal(config.outputDirectory, 'public');
   assert.deepEqual(config.regions, ['fra1']);
   assert.equal(config.functions['api/**/*.mjs'].includeFiles, 'db/supabase-prod-ca-2021.crt');
 });

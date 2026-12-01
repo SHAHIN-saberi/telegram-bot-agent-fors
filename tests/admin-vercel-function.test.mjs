@@ -47,3 +47,13 @@ test('Vercel admin functions disable automatic JSON body parsing and fail closed
     }
   }
 });
+
+test('nested passkey endpoints are explicit Vercel functions using the shared handler with raw bodies', async () => {
+  for (const ceremony of ['registration', 'authentication', 'step-up']) {
+    for (const operation of ['options', 'verify']) {
+      const endpoint = await import(`../api/auth/passkeys/${ceremony}/${operation}.mjs`);
+      assert.equal(endpoint.default, adminAuth);
+      assert.equal(endpoint.config.api.bodyParser, false);
+    }
+  }
+});

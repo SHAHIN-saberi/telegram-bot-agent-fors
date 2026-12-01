@@ -1,5 +1,7 @@
 # پنل راهبری تلگرام
 
+> **وضعیت فعلی و راهنمای تحویل:** ابتدا [`HANDOFF_FA.md`](./HANDOFF_FA.md) را بخوانید. متن زیر گزارش تاریخی است و اطلاعات deployment، bootstrap و token آن به‌روز نیست؛ بات و ناشر MTProto هنوز کامل و آمادهٔ بهره‌برداری نیستند.
+
 پنل خصوصی فارسی/RTL برای مدیریت اتصال Bot API و گیت‌های عملیاتی تلگرام. هستهٔ احراز هویت، WebAuthn، routeهای مدیریتی، token-to-Vault flow و PostgreSQL repository پیاده‌سازی و آزموده شده‌اند؛ Supabase POC در Frankfurt provision شده، دو migration کنترل‌شده و runtime role کم‌دسترسی نصب شده، اما Vercel deployment و آزمون WebAuthn روی hostname واقعی باقی است؛ **فعلاً آمادهٔ استفادهٔ عملیاتی نیست.**
 
 ## وضعیت و مرزبندی‌های ثابت

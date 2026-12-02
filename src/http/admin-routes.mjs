@@ -177,7 +177,7 @@ export function createAdminHandler({
           return;
         }
         if (route === '/destinations') {
-          const destinations = await repository.transaction((tx) => tx.listDestinations());
+          const destinations = await repository.transaction((tx) => tx.listDestinationBindings());
           send(res, 200, { ok: true, destinations });
           return;
         }

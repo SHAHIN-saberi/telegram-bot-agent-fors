@@ -63,3 +63,29 @@ test('nested bot disconnect route uses the same authenticated admin handler', as
   assert.equal(endpoint.default, adminApi);
   assert.equal(endpoint.config.api.bodyParser, false);
 });
+
+test('multi-segment /api paths are rewritten to the catch-all function', async () => {
+  const config = JSON.parse(await readFile(new URL('../vercel.json', import.meta.url), 'utf8'));
+  assert.ok(
+    config.rewrites.some((rule) => rule.source === '/api/:path*' && rule.destination === '/api/[...path]'),
+    'plain Vercel catch-alls match only one segment; nested admin paths (qr/start, webhook/enable, …) need this rewrite',
+  );
+});
+
+test('every nested admin endpoint is an explicit function re-exporting the shared handler', async () => {
+  const endpoints = [
+    'api/admin/owner-session/qr/start.mjs',
+    'api/admin/owner-session/qr/poll.mjs',
+    'api/admin/owner-session/cancel.mjs',
+    'api/admin/owner-session/disconnect.mjs',
+    'api/admin/webhook/enable.mjs',
+    'api/admin/webhook/disable.mjs',
+    'api/admin/bot-token/disconnect.mjs',
+    'api/admin/submission-decision.mjs',
+  ];
+  for (const path of endpoints) {
+    const endpoint = await import(`../${path}`);
+    assert.equal(endpoint.default, adminApi, `${path} must serve through the shared admin handler`);
+    assert.equal(endpoint.config.api.bodyParser, false, path);
+  }
+});

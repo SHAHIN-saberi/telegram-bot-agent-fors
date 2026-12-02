@@ -18,6 +18,10 @@
     {
       "source": "/webhooks/telegram",
       "destination": "/api/webhooks/telegram"
+    },
+    {
+      "source": "/api/:path*",
+      "destination": "/api/[...path]"
     }
   ],
   "headers": [

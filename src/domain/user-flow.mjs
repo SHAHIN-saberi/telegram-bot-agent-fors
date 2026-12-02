@@ -47,65 +47,13 @@ export function decodeCallback(data) {
   throw invalidFlow('CALLBACK_DATA_INVALID');
 }
 
-export const CONSENT_BUTTONS = Object.freeze([
-  Object.freeze([
-    Object.freeze({ text: 'می‌پذیرم و ادامه می‌دهم', callbackData: 'c:accept' }),
-    Object.freeze({ text: 'انصراف', callbackData: 'c:decline' }),
-  ]),
-]);
-
-export const MAIN_MENU_BUTTONS = Object.freeze([
-  Object.freeze([
-    Object.freeze({ text: 'راهنما', callbackData: 'm:help' }),
-    Object.freeze({ text: 'وضعیت من', callbackData: 'm:status' }),
-  ]),
-  Object.freeze([
-    Object.freeze({ text: 'بازگشت به منو', callbackData: 'm:main' }),
-  ]),
-]);
-
-export function menuTextFor(page, context = {}) {
-  if (page === 'consent') {
-    return '👋 به «راهبر تلگرام» خوش آمدید!\n\n'
-      + 'اینجا می‌توانید محتوای خود (متن، عکس، ویدیو، صدا، سند و آلبوم) را برای انتشار در کانال بفرستید؛ '
-      + 'پیش از انتشار، مدیران محتوا را بررسی می‌کنند.\n\n'
-      + 'برای شروع، ابتدا شرایط زیر را بپذیرید:\n'
-      + 'مدیران مجاز و حساب اجرایی پنل، محتوای ارسالی و مشخصات حساب شما را در یک گروه خصوصی می‌بینند. '
-      + 'در صورت تأیید مدیران، محتوای شما به‌صورت عمومی در کانال مقصد منتشر می‌شود.\n\n'
-      + 'محتوایی که خودتان حاوی اطلاعات شناسایی‌کننده باشد ممکن است شما را قابل شناسایی کند؛ ناشناس‌بودن مطلق تضمین نمی‌شود.';
-  }
-  if (page === 'declined') {
-    return 'انصراف ثبت شد. هر زمان بخواهید با /start دوباره شروع کنید.';
-  }
-  if (page === 'help') {
-    return 'راهنما:\n'
-      + '• متن، عکس، ویدیو، صدا، سند و آلبوم را مستقیمً در همین گفتگو بفرستید.\n'
-      + '• پیش از انتشار، مدیران در گروه خصوصی بررسی می‌کنند و در صورت تأیید، محتوا در کانال منتشر می‌شود.\n'
-      + '• وضعیت پرونده‌های خود را از «وضعیت من» ببینید.\n'
-      + '• برای بازگشت به منوی اصلی، «بازگشت به منو» را بزنید.';
-  }
-  if (page === 'status') {
-    const numberLine = context.publicNumber
-      ? `شمارهٔ داخلی شما: ${context.publicNumber}\nاین عدد کد ورود نیست و هرگز در کانال منتشر نمی‌شود.\n`
-      : '';
-    const counts = context.counts ?? {};
-    return 'وضعیت حساب شما:\n'
-      + numberLine
-      + `در انتظار بررسی: ${counts.pending ?? 0}\n`
-      + `تأییدشده: ${counts.approved ?? 0}\n`
-      + `منتشرشده: ${counts.published ?? 0}\n`
-      + `ردشده: ${counts.rejected ?? 0}`;
-  }
-  const numberLine = context.publicNumber
-    ? `شمارهٔ داخلی شما: ${context.publicNumber}\nاین عدد کد ورود نیست و هرگز در کانال منتشر نمی‌شود.\n\n`
-    : '';
-  return `${numberLine}خوش آمدید! محتوای خود را در همین گفتگو بفرستید؛ پس از بررسی مدیران، در صورت تأیید منتشر می‌شود.`
-    + '\n\nبرای راهنمایی «راهنما» و برای پیگیری پرونده‌ها «وضعیت من» را بزنید.';
+// Old menu callbacks are decoded above only to give existing buttons an expiry response.
+export function menuTextFor() {
+  return 'در حال ارسال پیام به crush\n\nبرای لغو ارسال /start';
 }
 
-export function menuButtonsFor(page) {
-  if (page === 'main' || page === 'help' || page === 'status') return MAIN_MENU_BUTTONS;
-  return CONSENT_BUTTONS;
+export function menuButtonsFor() {
+  return [];
 }
 
 export function normalizeFlowState(value) {

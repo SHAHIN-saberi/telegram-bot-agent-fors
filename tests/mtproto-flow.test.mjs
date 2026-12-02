@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   pollQrLogin,
+  mtprotoUserId,
   qrLoginUrl,
   requestQrLogin,
   resolveMtprotoCredentials,
@@ -313,6 +314,8 @@ test('publisher fails closed when send-as proof, owner identity or destination i
     state: 'approved',
     sourceChatId: '-1002223334445',
     sourceMessageIds: ['55'],
+    stagingChatId: '-1002223334445',
+    stagingMessageIds: ['55'],
     contentKind: 'text',
   };
   const destination = {
@@ -421,9 +424,11 @@ test('publisher forwards with dropAuthor + send-as channel and returns message i
   const submission = {
     id: '22222222-2222-4222-8222-222222222222',
     state: 'publishing',
-    sourceChatId: '-1002223334445',
-    sourceMessageIds: ['55'],
-    contentKind: 'text',
+    sourceChatId: '555001',
+    sourceMessageIds: ['42'],
+    stagingChatId: '-1002223334445',
+    stagingMessageIds: ['55'],
+    contentKind: 'sticker',
   };
   const destination = {
     purpose: 'publish',
@@ -449,6 +454,7 @@ test('publisher forwards with dropAuthor + send-as channel and returns message i
   assert.equal(forward.dropAuthor, true);
   assert.equal(forward.toPeer, -1009998887776);
   assert.equal(forward.fromPeer, -1002223334445);
+  assert.deepEqual(forward.id, [55]);
   assert.equal(forward.sendAs.className, 'Channel');
   assert.ok(Array.isArray(forward.randomId) && forward.randomId.length === 1);
   assert.equal(typeof forward.randomId[0], 'bigint');
@@ -464,6 +470,8 @@ test('publisher primes the entity cache with dialogs and stays retryable when a 
     state: 'publishing',
     sourceChatId: '-1002223334445',
     sourceMessageIds: ['55'],
+    stagingChatId: '-1002223334445',
+    stagingMessageIds: ['55'],
     contentKind: 'text',
   };
   const destination = {
@@ -580,6 +588,8 @@ test('createPublisherFromEnv loads the connected owner session through the Vault
     state: 'publishing',
     sourceChatId: '-1002223334445',
     sourceMessageIds: ['55'],
+    stagingChatId: '-1002223334445',
+    stagingMessageIds: ['55'],
     contentKind: 'text',
   };
   const destination = {
@@ -813,4 +823,11 @@ test('setWebhook/deleteWebhook call the Bot API with the secret and validate inp
     () => api.setWebhook({ url: 'https://panel.example.vercel.app/x', secretToken: 'short' }),
     (error) => error instanceof TelegramBotApiError && error.code === 'TELEGRAM_RESPONSE_INVALID',
   );
+});
+
+test('GramJS long user IDs are accepted without loss of precision', () => {
+  assert.equal(mtprotoUserId({ toString: () => '777001' }), '777001');
+  assert.equal(mtprotoUserId(777001n), '777001');
+  assert.equal(mtprotoUserId(Number.MAX_SAFE_INTEGER + 1), null);
+  assert.equal(mtprotoUserId({ toString: () => 'NaN' }), null);
 });

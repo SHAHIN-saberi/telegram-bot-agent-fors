@@ -226,6 +226,16 @@ export async function pollQrLogin({
   }
 }
 
+// GramJS TL long values are big-integer objects, not JavaScript numbers.
+export function mtprotoUserId(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number' && (!Number.isSafeInteger(value) || value <= 0)) return null;
+  let text;
+  try { text = String(value); } catch { return null; }
+  if (!/^[1-9]\d{0,18}$/.test(text) || BigInt(text) > 9223372036854775807n) return null;
+  return text;
+}
+
 async function interpretExportResult(result, client) {
   const { Api } = await import('telegram/tl/index.js');
   const className = result?.className;
@@ -233,7 +243,7 @@ async function interpretExportResult(result, client) {
   if (className === 'auth.LoginTokenSuccess'
       && result.authorization?.className === 'auth.Authorization') {
     const user = result.authorization.user;
-    const ownerUserId = user && typeof user.id === 'number' ? String(user.id) : null;
+    const ownerUserId = mtprotoUserId(user?.id);
     if (!ownerUserId) throw authError('OWNER_QR_FAILED', 502);
     return Object.freeze({
       status: 'connected',

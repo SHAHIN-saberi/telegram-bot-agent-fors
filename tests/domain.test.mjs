@@ -256,3 +256,14 @@ test('publish command never falls back to the Owner profile or accepts an uncert
   assertAppError(() => buildPublishCommand({ ...input, ownerSession: { status: 'connected', ownerUserId: '555002' } }), 'OWNER_ID_MISMATCH');
   assertAppError(() => buildPublishCommand({ ...input, submission: { ...input.submission, sourceMessageIds: [] } }), 'INVALID_SOURCE_MESSAGES');
 });
+
+test('intake recognizes common anonymous content and rejects service or paid events', async () => {
+  const { classifyMessageContent } = await import('../src/domain/intake.mjs');
+  for (const kind of ['photo', 'video', 'animation', 'voice', 'video_note', 'audio', 'sticker', 'document', 'poll', 'contact', 'location', 'venue', 'dice']) {
+    assert.equal(classifyMessageContent({ [kind]: {} }).supported, true, kind);
+  }
+  assert.equal(classifyMessageContent({ text: 'hello' }).kind, 'text');
+  assert.equal(classifyMessageContent({ photo: [{}], media_group_id: 'group1' }).mediaGroupId, 'group1');
+  assert.equal(classifyMessageContent({ service_message: true }).supported, false);
+  assert.equal(classifyMessageContent({ paid_media: {} }).supported, false);
+});

@@ -131,3 +131,20 @@ test('menu methods reject a response belonging to a different chat or message', 
   await assert.rejects(api.sendMenu({ chatId: '123', text: 'hello' }), { code: 'TELEGRAM_RESPONSE_INVALID' });
   await assert.rejects(api.editMenu({ chatId: '123', messageId: 42, text: 'hello' }), { code: 'TELEGRAM_RESPONSE_INVALID' });
 });
+
+test('copy methods parse Telegram MessageId objects and profile buttons are bounded', async () => {
+  const calls = [];
+  const api = new TelegramBotApi({ token: TOKEN, fetchImpl: async (url, options) => {
+    const method = new URL(url).pathname.split('/').pop();
+    calls.push({ method, body: JSON.parse(options.body) });
+    const result = method === 'copyMessage' ? { message_id: 9 }
+      : method === 'copyMessages' ? [{ message_id: 10 }, { message_id: 11 }]
+        : { message_id: 12, chat: { id: 123 } };
+    return jsonResponse({ ok: true, result });
+  } });
+  assert.equal((await api.copyMessage({ chatId: '123', fromChatId: '456', messageId: '1' })).messageId, '9');
+  assert.deepEqual(await api.copyMessages({ chatId: '123', fromChatId: '456', messageIds: ['1', '2'] }), ['10', '11']);
+  await api.sendMenu({ chatId: '123', text: 'review', buttons: [[{ text: 'profile', url: 'tg://user?id=456' }]] });
+  assert.deepEqual(calls[2].body.reply_markup.inline_keyboard[0][0], { text: 'profile', url: 'tg://user?id=456' });
+  await assert.rejects(api.sendMenu({ chatId: '123', text: 'bad', buttons: [[{ text: 'x', url: 'https://evil.example' }]] }), { code: 'KEYBOARD_INVALID' });
+});

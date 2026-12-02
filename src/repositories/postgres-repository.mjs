@@ -736,38 +736,13 @@ class PostgresTransaction {
       throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
     }
     const result = await this.#query(`
-      insert into app_private.telegram_users (user_id, username, display_name, last_seen_at, updated_at)
-      values ($1::bigint, $2, $3, $4::timestamptz, $4::timestamptz)
+      insert into app_private.telegram_users (user_id, username, display_name, flow_state, last_seen_at, updated_at)
+      values ($1::bigint, $2, $3, 'active', $4::timestamptz, $4::timestamptz)
       on conflict (user_id) do update set
+        flow_state = case app_private.telegram_users.flow_state
+          when 'blocked' then 'blocked' when 'active' then 'awaiting_consent' else 'active' end,
         username = coalesce(excluded.username, app_private.telegram_users.username),
         display_name = coalesce(excluded.display_name, app_private.telegram_users.display_name),
-        last_seen_at = excluded.last_seen_at,
-        updated_at = excluded.updated_at
-      returning user_id::text, public_number, flow_state, menu_chat_id::text, menu_message_id::text,
-        menu_page, consent_at::text, username, display_name
-    `, [id, username ?? null, displayName ?? null, timestamp]);
-    if (result.rowCount !== 1) throw storageUnavailable();
-    return mapTelegramUser(result.rows[0]);
-  }
-
-  async grantTelegramUserConsent({ userId, username, displayName, now = new Date() }) {
-    const id = normalizePositiveTelegramId(userId);
-    const timestamp = normalizeTimestamp(now);
-    const result = await this.#query(`
-      insert into app_private.telegram_users
-        (user_id, username, display_name, flow_state, consent_at, public_number, last_seen_at, updated_at)
-      values (
-        $1::bigint, $2, $3, 'active', $4::timestamptz,
-        nextval('app_private.public_number_seq'), $4::timestamptz, $4::timestamptz
-      )
-      on conflict (user_id) do update set
-        username = coalesce(excluded.username, app_private.telegram_users.username),
-        display_name = coalesce(excluded.display_name, app_private.telegram_users.display_name),
-        flow_state = case
-          when app_private.telegram_users.flow_state = 'blocked'
-          then app_private.telegram_users.flow_state else 'active' end,
-        consent_at = coalesce(app_private.telegram_users.consent_at, excluded.consent_at),
-        public_number = coalesce(app_private.telegram_users.public_number, excluded.public_number),
         last_seen_at = excluded.last_seen_at,
         updated_at = excluded.updated_at
       returning user_id::text, public_number, flow_state, menu_chat_id::text, menu_message_id::text,

@@ -3,12 +3,12 @@ import { normalizeTelegramChatId, normalizePositiveTelegramId } from './telegram
 
 const CONTENT_KINDS = new Set([
   'text', 'photo', 'video', 'audio', 'voice', 'video_note', 'document',
-  'animation', 'sticker', 'poll', 'album',
+  'animation', 'sticker', 'poll', 'album', 'contact', 'location', 'venue', 'dice',
 ]);
 
 const UNSUPPORTED_KINDS = new Set([
   'service', 'paid_media', 'giveaway', 'giveaway_winners', 'invoice', 'web_app',
-  'dice', 'game', 'venue', 'contact', 'location', 'story',
+  'game', 'story',
 ]);
 
 /**
@@ -37,10 +37,11 @@ export function classifyMessageContent(message) {
   if (message.sticker) return withAlbum('sticker', message);
   if (message.document) return withAlbum('document', message);
   if (message.poll) return withAlbum('poll', message);
-  if (message.contact || message.location || message.venue) {
-    return Object.freeze({ kind: 'contact', supported: false, mediaGroupId: null });
-  }
-  if (message.dice || message.game || message.invoice || message.web_app_data) {
+  if (message.venue) return withAlbum('venue', message);
+  if (message.location) return withAlbum('location', message);
+  if (message.contact) return withAlbum('contact', message);
+  if (message.dice) return withAlbum('dice', message);
+  if (message.game || message.invoice || message.web_app_data) {
     return Object.freeze({ kind: 'unsupported', supported: false, mediaGroupId: null });
   }
   if (typeof message.text === 'string' && message.text.length > 0) {

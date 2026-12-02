@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ApplicationError } from '../domain/errors.mjs';
 import { buildPublishCommand, PUBLISH_UNCERTAIN } from '../domain/publish-policy.mjs';
-import { createGramJsClient, resolveMtprotoCredentials } from './mtproto-session.mjs';
+import { createGramJsClient, resolveMtprotoCredentials, mtprotoUserId } from './mtproto-session.mjs';
 
 function publishError(code, status = 502) {
   return new ApplicationError(code, status);
@@ -201,9 +201,6 @@ export function createMtprotoPublisher({
       submission, destination, ownerSession, expectedOwnerUserId, now: nowArg,
     }) {
       if (!submission || !destination) throw publishError('PUBLISH_BLOCKED_DESTINATION', 503);
-      if (submission.contentKind !== 'text') {
-        throw publishError('PUBLISH_BLOCKED_TEXT_ONLY', 400);
-      }
       const nowMs = nowArg instanceof Date ? nowArg.getTime() : (nowArg ?? now().getTime());
       const client = await loadClient();
       const { Api } = await import('telegram/tl/index.js');
@@ -216,7 +213,7 @@ export function createMtprotoPublisher({
       try {
         // 1) Prove the live session belongs to the expected Owner account.
         me = await client.getMe();
-        const meId = me && typeof me.id === 'number' ? String(me.id) : null;
+        const meId = mtprotoUserId(me?.id);
         if (!meId || !expectedOwnerUserId || meId !== String(expectedOwnerUserId)) {
           await resetClient();
           throw publishError('PUBLISH_BLOCKED_OWNER_SESSION', 409);
@@ -247,7 +244,8 @@ export function createMtprotoPublisher({
         // 3) The shared fail-closed guard re-checks state, destination, owner
         //    session identity and send-as freshness before anything is sent.
         command = buildPublishCommand({
-          submission,
+          // Publish the anonymous moderation copy, not the bot's private chat.
+          submission: { ...submission, sourceChatId: submission.stagingChatId, sourceMessageIds: submission.stagingMessageIds },
           destination,
           ownerSession,
           expectedOwnerUserId,

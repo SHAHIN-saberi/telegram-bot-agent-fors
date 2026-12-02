@@ -1,9 +1,9 @@
 # تحویل جامع پروژهٔ بات و پنل تلگرام
 
-**تاریخ ثبت:** ۱ دسامبر ۲۰۲۶ (UTC) — به‌روزرسانی همان روز
+**تاریخ ثبت:** ۱ دسامبر ۲۰۲۶ (UTC) — آخرین به‌روزرسانی: **۲ دسامبر ۲۰۲۶**
 **مخزن:** `SHAHIN-saberi/telegram-bot-agent-fors`، خصوصی
 **شاخهٔ کار این جلسه:** `arena/581b7aa4-telegram-bot-agent-fors`، منشعب از `75587e168b8d41f8a7ccb33812839810f7e7c2f0`
-**وضعیت کلی:** مسیر کامل کد (webhook→router→intake→تصمیم→outbox→dispatcher→worker/cron→MTProto publish) پیاده‌سازی و با ۷۳ تست محلی پوشش داده شده است؛ هنوز روی محیط واقعی (Supabase زنده، Vercel، Telegram) اعمال/آزمایش نشده و ادعای آمادگی production ندارد. این سند کلید یا مقدار محرمانه ندارد.
+**وضعیت کلی:** مسیر کامل کد پیاده‌سازی شده و با **۸۲/۸۲ تست محلی** پوشش داده می‌شود. PRهای **#2 تا #5 همه merge شده‌اند** و production روی commit `1c511d1` (merge پنجم) READY/PROMOTED است. با این حال **دو مشکل زنده باقی است** (بات جواب `/start` نمی‌دهد؛ ورود QR خطای 502 می‌دهد) — ریشه‌یابی‌های انجام‌شده و **runbook تشخیص بعدی در بخش «۳٫الف»** آمده است؛ **پیش از هر کاری آن بخش را کامل بخوانید.** این سند کلید یا مقدار محرمانه ندارد.
 
 > این فایل نقطهٔ شروع Agent بعدی است. سندهای زیر `docs/original-handoff/` نسخه‌های تاریخیِ دست‌نخوردهٔ ورک‌اسپیس قبلی هستند، نه گزارش وضعیت امروز. بخشی از README و `docs/implementation-status-fa.md` هم قدیمی است و می‌گوید deploy یا bootstrap انجام نشده؛ در تعارض تاریخی، مشاهدات تاریخ‌دار این سند را ببینید و وضعیت زنده را دوباره بررسی کنید. هیچ ادعایی مبنی بر آمادگی production نکنید.
 
@@ -14,7 +14,7 @@
 معماری انتخاب‌شده:
 
 1. **Bot API** برای `/start`، اطلاع‌رسانی و رضایت کاربر، دریافت محتوا، یک منوی دکمه‌ای قابل ویرایش، کپی به گروه خصوصی بررسی و کارت/دکمه‌های مدیران.
-2. **MTProto با حساب Owner** برای انتشار محتوای تأییدشده از گروه بررسی به کانال، نه انتشار Bot API به‌عنوان جایگزین خاموش. ورود دستی Owner از پنل: شماره → کد رسمی Telegram → در صورت لزوم رمز دومرحله‌ای؛ نه QR به‌عنوان مسیر اصلی.
+2. **MTProto با حساب Owner** برای انتشار محتوای تأییدشده از گروه بررسی به کانال، نه انتشار Bot API به‌عنوان جایگزین خاموش. ورود Owner از پنل با **QR-Code (account-session)** به فرمان صریح مالک (جایگزین شماره/کد پیامکی و 2FA و جایگزین ثبت API در my.telegram.org): پیش‌فرض جفت عمومی Telegram Desktop (`2040`) مگر اینکه `TELEGRAM_API_ID/HASH` تنظیم شده باشد.
 3. هویت عمومی باید **کانال مقصد** باشد. `channels.getSendAs` و `send_as=channel` باید در مقصد آزمایشی بررسی شوند؛ اگر مجاز/قابل تأیید نیست، انتشار fail-closed. بدون موافقت صریح در طراحی، هرگز به پروفایل شخصی Owner یا Bot API-only fallback نشود. `drop_author` و نمایش/attribution با رسانه و آلبوم باید در کلاینت‌های واقعی آزموده شوند؛ ناشناسی مطلق تضمین نمی‌شود.
 4. Vercel پنل و webhook کوتاه‌مدت را اجرا کند؛ یک **worker پایدار و تک‌نویسنده** با lock مستقل برای نشست Owner لازم است. PostgreSQL/outbox و PGMQ طرح پیشنهادی‌اند، اما وجود جدول outbox به معنای نصب PGMQ یا وجود consumer نیست.
 5. پنل امن با username/password اولیهٔ تصادفیِ یک‌بارنمایش، تغییر اجباری، دو Passkey مستقل، step-up، token داخل Vault، ثبت audit، انتخاب کانال/گروه از چت‌های شناخته‌شده و وضعیت عملیاتی. چت‌ها از updateهای مجاز کشف می‌شوند؛ دسترسی خودکار به تمام چت‌ها فرض نشود.
@@ -48,12 +48,56 @@
 
 **تفاوت مهم:** API و تست سبز یا Vercel `READY` به معنی ثبت webhook، دریافت محتوای کاربر یا انتشار موفق نیست. وضعیت اخیر محیط‌ها را پیش از هر تغییر دوباره با metadata بررسی کنید.
 
+## ۳٫الف. مشکلات باز و ریشه‌یابی‌ها — **مهم‌ترین بخش برای چت جدید** (۲ دسامبر ۲۰۲۶)
+
+**اولویت‌های صریح مالک:** (۱) **بات در تلگرام به `/start` پاسخ دهد**؛ (۲) **ورود QR و کارکرد انتشار سلف**. مالک دستور داده به‌جای ادامهٔ کدنویسی کور، کل دانسته‌ها اینجا نوشته شود.
+
+### الف) بات هنوز به `/start` جواب نمی‌دهد — وضعیت تشخیص
+
+- **شواهد قطعی اولیه (Supabase):** `app_private.telegram_updates` = **۰**، `app_private.audit_events` = **۰** → یعنی تا قبل از PR#5 هیچ اپدیتی به webhook نرسیده و `setWebhook` هرگز با موفقیت اجرا نشده بود. پیل «فعال» قدیمی فقط **پرچم env** را نشان می‌داد نه وضعیت واقعی تلگرام.
+- **PR#5 انجام داد:** اصلاح ۵۰۰ شدن enable/disable/drain (درس appendAudit — پایین)، و `GET /api/admin/webhook` حالا زنده `getWebhookInfo` می‌زند و فیلدهای `enabled` (پرچم)، `registered` (ثبت واقعی در تلگرام)، `pendingUpdateCount`، `liveState` (`ok|unavailable|bot_missing`) و `url` برمی‌گرداند؛ پیل پنل بر اساس `registered` رنگ/متن می‌گیرد.
+- **اسکرین‌شاوت آخر مالک:** درخواست `enable` در network دیده می‌شود (وضعیتش معلوم نیست) ولی تلگرام تا ساعت ۲۰:۴۱ همچنان بی‌پاسخ است.
+- **احتمال‌های باقی‌مانده به ترتیب اهمیت:**
+  1. **🔴 ناسازگاری پرچم (احتمال اول):** `src/runtime/telegram-webhook-runtime.mjs` فقط `env.TELEGRAM_WEBHOOK_ENABLED === 'true'` را قبول دارد، ولی `GET /api/admin/webhook` هم `'1'` هم `'true'` را «فعال» نشان می‌دهد. اگر مقدار env برابر `1` باشد ⇒ پیل «فعال» + runtime **خاموش** + هر درخواست ورودی با **503 `WEBHOOK_NOT_CONFIGURED`** رد می‌شود ⇒ سکوت کامل بدون هیچ ردی در دیتابیس. **اول از پاسخ GET /webhook فیلد `enabled` را ببینید؛ اگر با `1` فعال می‌شود یا runtime را `['true','1']` کنید یا مقدار env را `true` کنید** (خواندن مقدار env ممنوع است — از پاسخ API بفهمید).
+  2. `enable` اجرا نشده یا شکسته (ردیف `webhook.enable` در audit نیست → کد خطای toast/network را ببینید؛ قبلاً `WEBHOOK_REGISTRATION_FAILED` 502 یا خطای سمت شبکه ممکن است).
+  3. ثبت شده ولی **secret یا URL نادرست** → تلگرام با خطای 401/404 retry می‌کند؛ در `pendingUpdateCount` و `lastError` پنل دیده می‌شود.
+  4. اپدیت می‌رسد ولی پردازش شکست می‌خورد → `outbox_jobs` (وضعیت/خطا) و `telegram_users` (آیا `/start` به `upsertTelegramUserStart` رسیده).
+- **Runbook تشخیص (Supabase connector با `project_ref: tngkizgsaczmixbfbgml`؛ حتماً schema کامل `app_private.` بدهید وگرنه 42P01):**
+  ```sql
+  select action, metadata->>'url' as url, created_at
+    from app_private.audit_events order by created_at desc limit 10;
+  select count(*) as updates, max(received_at) as last_at from app_private.telegram_updates;
+  select job_type, status, count(*) from app_private.outbox_jobs group by 1, 2;
+  select count(*) from app_private.telegram_users;
+  ```
+  + پاسخ `GET /api/admin/webhook` از پنل (فیلدهای بالا).
+  **تفسیر:** audit ندارد → enable شکسته؛ audit دارد ولی updates صفر → ثبت واقعی نشده یا پرچم/secret/URL مشکل دارد؛ updates > 0 ولی jobs صفر → router داخل webhook شکست خورده (خطای ورودی در getWebhookInfo)؛ jobs هست و failed → متن خطا از outbox (بدون افشای token).
+
+### ب) `qr/start` هنوز → 502 `OWNER_QR_FAILED` **بعد از** اصلاح connect (PR#5)
+
+- قبلاً ریشهٔ قطعی پیدا شده بود: gramjs بدون `connect()` صریحاً throw می‌کند (`Cannot send requests while disconnected`) → همان 502 فوری. **`connect()` در `requestQrLogin`/`pollQrLogin`/`loadClient` publisher اضافه و در PR#5 merge شد، ولی مالک همچنان 502 می‌بیند.**
+- **یعنی یکی از این‌ها:**
+  1. **خودِ `connect()` شکست می‌خورد** (شبکهٔ خروجی Vercel fra1 به DCهای تلگرام / WSS) و چون `mapQrError` فقط FLOOD_WAIT و API_ID/HASH_INVALID را تفکیک می‌کند، همه چیز همان `OWNER_QR_FAILED` 502 عمومی می‌شود. **اولین قدم: تفکیک فاز خطا** — در catch مسیر QR، خطای `connect` را با کد مجزا (مثلاً `MTProto_CONNECT_FAILED`، وضعیت 502، بدون متن خام) مپ کنید تا toast/network علت را نشان دهد؛ سپس اگر connect بود `useWSS: false` (TCP به‌جای WSS) یا گزینهٔ اتصال جایگزین را امتحان کنید.
+  2. خطای RPC غیرمنتظرهٔ `ExportLoginToken` که در لیست تفکیک‌شده نیست (نادر روی اولین export).
+  3. `assertApiCredentials` TypeError (502 سریع) — فقط اگر credential ناقص برسد؛ override نامعتبر env قبلاً به `MTProto_NOT_CONFIGURED` 503 یا TypeError 500 می‌خورد نه 502، پس بعید است.
+- **راستی‌آزمایی deploy:** production = merge پنجم `1c511d1` با `dpl_5Hgy4LcLRtk1AtqNZ7nd8xLSsGPR` (READY/PROMOTED) — یعنی کد connect واقعاً روی production هست؛ پس 502ی اخیر از نبودِ کد نیست.
+- تست محلی: `node --test tests/mtproto-flow.test.mjs` — فایک‌ها `invoke` قبل از `connect` را رد می‌کنند.
+
+### ج) مشکلات کوچک‌تر مشاهده‌شده
+
+- **مقصد staging ثبت نشده** (پنل: «مقصد تنظیم نشده است») — بدون آن intake بسته است و به کاربر پیام «پذیرش محتوا فعلاً بسته است» داده می‌شود. فرم «مقاصد ارسال» chat id را دستی هم قبول دارد و زنده `getChat` چک می‌کند؛ برای `known_chats` یا پیام/عضویت بات لازم است (بعد از درست‌شدن webhook).
+- درخواست‌های `options`/`verify` در network = ceremony سلامت step-up هنگام POSTهای حساس — **طبیعی است، خطا نیست**.
+
+### قواعد ثابت (یادآوری)
+
+فقط Vercel + Supabase (بدون VPS، بدون پلن پولی)؛ هیچ secret در چت/git/log؛ migrationهای اعمال‌شده دست‌نخورده (فقط نسخهٔ جدید نسخه‌دار)؛ **rewrite عمومی `/api/:path*` ممنوع**؛ **فایل function جدید زیر `api/` ممنوع (سقف ۱۲)**؛ نام متدها از خود repository/transaction کپی شود؛ تست نباید method غیرواقعی به fake بدهد؛ curl به vercel.app از sandbox جواب نمی‌دهد (SSL_ERROR_SYSCALL) — راستی‌آزمایی با metadata و connector.
+
 ## ۴. زیرساخت و deploymentهای شناخته‌شده
 
 - Vercel project موجود: `telegram-bot-panel`, project ID `prj_j6JRZBtY9lyrKyBocr0gdIKTGIWp`, team `team_lwUuKItKf4A0uxFKx1uA3xBF`. دامنه: `https://telegram-bot-panel-nine.vercel.app`؛ RP ID به همان hostname وابسته است. Source به GitHub متصل است و production branch تنظیم‌شدهٔ پروژه `main` بود. این جلسه فقط روی شاخهٔ فوق کار کرده است.
-- آخرین deployment production که در این گفتگو صریحاً بررسی شد: `dpl_61QhH8PYS5fxgELUNu354fz2QTzb`, commit `46ddf180247375c08b97ec2ed3fa8cc090c2be90`, `READY` و `PROMOTED` با `aliasAssigned`. بعد از آن `af001f5` روی شاخه push شد، ولی deploy production آن در این گفتگو انجام یا تأیید نشد؛ صرف preview خودکار را production تصور نکنید.
+- **تاریخچهٔ production (به‌روز ۲ دسامبر):** merge پنجم → `1c511d1` با `dpl_5Hgy4LcLRtk1AtqNZ7nd8xLSsGPR` (**READY + PROMOTED**؛ از شاخه: `abf9e05` → `723e957` → `38e1f0c`). قبلی‌ها: `22a9493` (`dpl_9JypcTGcTGdVD6VuTBqUGA8rWdXg`) = scoped rewrite + دارک‌مود + پیام خوش‌آمد و «دریافت پیام»؛ `b6f218f` (`dpl_Gh6T2E2Qr614r1mVZJYGQ8Dpu8Vs`) = rewrite عمومی که **کل API را ۴۰۴ کرد** (اصلاح‌شده)؛ `abf9e05` (`dpl_76hDjkoz2QRR4f18zyRehf2ooLJW`)؛ `46ddf18` (`dpl_61QhH8PYS5fxgELUNu354fz2QTzb`) قدیمی. deployment ناموفق: `dpl_Hm9p1GBiaXwcfBr1HgakFjPTqdTK` (سقف ۱۲ تابع)، `dpl_Dr93caum449JTz2NnTPx3MeqLd1M` (Cron روزانه نبودن). **صرف preview خودکار را production تصور نکنید.**
 - پیش‌تر `dpl_1HUQee68eSaPRbTnxmvErjVDuSLx` شامل routeهای صریح nested Passkey بود. Build قبلی به علت framework autodetection و `unused_function` مشکل داشت؛ `framework: null` در commit `063bf0e` راه‌حل بود. Node 26 دربارهٔ گسترهٔ engines و install script مربوط به `argon2@0.45.2` هشدار داد؛ عملکرد deployment جدید/بسته‌بندی را دوباره بررسی کنید.
-- envهای production: `DATABASE_URL`, `AUTH_RATE_LIMIT_SECRET`, `PANEL_BOOTSTRAP_KEY`, `PANEL_BASE_URL`, `WEBAUTHN_RP_ID` (قبلی) + اکنون `TELEGRAM_WEBHOOK_ENABLED=1`, `TELEGRAM_WEBHOOK_SECRET`, `CRON_SECRET` (ساختهٔ agent با مقادیر تصادفی، هدف production، مقادیر فقط در فایل gitignored `local-secrets.env.txt` و connector؛ هرگز در chat/git). `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` **اختیاری** است: بدون آن‌ها ورود QR و publish با جفت عمومی Telegram Desktop (پیش‌فرض `resolveMtprotoCredentials`) کار می‌کند؛ اگر مالک جفت خودش را بگذارد، override معتبر لازم است (نیمه‌عتبر → fail-closed). `PANEL_BOOTSTRAP_KEY` را کاربر خودش در تنظیمات حساس Vercel گذاشت. وضعیت فعلی، targetها و feature flagها را از metadata بازبینی کنید؛ مقدار secret را نخوانید/نمایش ندهید. SSO protection قبلاً `all_except_custom_domains` بود.
+- envهای production: `DATABASE_URL`, `AUTH_RATE_LIMIT_SECRET`, `PANEL_BOOTSTRAP_KEY`, `PANEL_BASE_URL`, `WEBAUTHN_RP_ID` (قبلی) + اکنون `TELEGRAM_WEBHOOK_ENABLED`، `TELEGRAM_WEBHOOK_SECRET`، `CRON_SECRET` (ساختهٔ agent با مقادیر تصادفی، هدف production، مقادیر فقط در فایل gitignored `local-secrets.env.txt` و connector؛ هرگز در chat/git). **⚠️ ناسازگاری پرچم:** runtime فقط `'true'` را قبول دارد ولی GET /webhook هم `'1'` را «فعال» نشان می‌دهد — قبل از هر چیز از فیلد `enabled` پاسخ API مطمئن شوید (جزئیات در ۳٫الف). `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` **اختیاری** است: بدون آن‌ها ورود QR و publish با جفت عمومی Telegram Desktop (پیش‌فرض `resolveMtprotoCredentials`) کار می‌کند؛ اگر مالک جفت خودش را بگذارد، override معتبر لازم است (نیمه‌عتبر → fail-closed). `PANEL_BOOTSTRAP_KEY` را کاربر خودش در تنظیمات حساس Vercel گذاشت. وضعیت فعلی، targetها و feature flagها را از metadata بازبینی کنید؛ مقدار secret را نخوانید/نمایش ندهید. SSO protection قبلاً `all_except_custom_domains` بود.
 - `fetch_page` و curl از محیط قبلی به دامنه به `SSL_ERROR_SYSCALL` رسیدند و `list_deployment_files` برای یکی از buildها 404 داد؛ علت قطعی معلوم نشد. تجربهٔ واقعی Owner در پنل شاهد جداگانهٔ دسترسی اوست. غیرفعال‌سازی TLS یا تغییر دامنه راه‌حل مجاز نیست.
 - در این جلسه preview شاخهٔ کاری با commit `ab15605` با موفقیت build شد: `dpl_Barjur9s8Xp8EAF1tANpRdcfSzke`، `READY`، alias `telegram-bot-panel-git-arena-581b7aa4-tel-d30857-shahin-saberi4.vercel.app` (curl مستقیم از sandbox همچنان `SSL_ERROR_SYSCALL` است). خطای اولیهٔ `dpl_Dr93caum449JTz2NnTPx3MeqLd1M` به‌خاطر cron بیش از یک‌بار در روز روی پلن Hobby بود و با `0 3 * * *` حل شد. PR #2 از این شاخه به `main` باز است (migration ۳ اعمال و envهای webhook/cron ساخته شده‌اند؛ تا تأیید مالک merge نشود).
 - Supabase POC موجود: project ref `tngkizgsaczmixbfbgml`, Free, Frankfurt `eu-central-1`. آخرین بررسی metadata وضعیت `ACTIVE_HEALTHY` برای پروژه، DB و pooler بود. وضعیت لحظه‌ای را دوباره چک کنید؛ بدون گرفتن/افشای credential.
@@ -64,7 +108,7 @@
 
 ## ۵. نقشهٔ کد
 
-- `public/index.html`, `public/app.js`, `public/styles.css`: پنل فارسی؛ بخش‌های مقاصد، صف بازبینی (تأیید/رد با step-up)، مدیران تلگرام و ورود/قطع نشست Owner اضافه شده‌اند.
+- `public/index.html`, `public/app.js`, `public/styles.css`: پنل فارسی؛ بخش‌های مقاصد، صف بازبینی (تأیید/رد با step-up)، مدیران تلگرام و ورود/قطع نشست Owner اضافه شده‌اند. **به‌روز ۲ دسامبر:** دارک‌مود کامل (توکن‌های رنگ متکی بر CSS vars + سوییچ روشنه/تاریک در هدر با `localStorage` + `<meta name="color-scheme">`)؛ پیام خوش‌آمد بعد از ورود موفق بدون token در متن؛ صفحهٔ «دریافت پیام» (`GET /api/admin/telegram/updates` → `telegram_updates` با `LIMIT 100 DESC`، بدون توکن) با لینک کنار سکشن بات؛ پیل وب‌هیوک بر اساس `registered` زنده با کلاس `is-warning`.
 - `src/services/admin-auth-service.mjs`, `src/security/admin-auth.mjs`, `src/http/admin-auth-routes.mjs`, `api/auth/`: bootstrap، session، Argon2id، WebAuthn، CSRF، routeهای صریح nested.
 - `src/services/bot-integration-service.mjs`: verify با `getMe`، ذخیره در Vault، audit و قطع.
 - `src/integrations/telegram-bot-api.mjs`: client با origin ثابت، timeout، پاسخ محدود، menu و copyMessage/copyMessages/deleteMessage؛ خطاها فقط reason شناسنامه‌ای دارند (متن خام Telegram ذخیره/نمایش داده نمی‌شود).
@@ -80,19 +124,21 @@
 - ⚠️ **دو درس production دیگر:** (۱) `appendAudit` فقط روی **`PostgresTransaction`** هست — صداهای `repository.appendAudit(...)` مستقیم (enable/disable/drain webhook) TypeError خام می‌دادند و **هر POST را ۵۰۰ می‌کردند**؛ الگوی درست `repository.transaction((tx) => tx.appendAudit(...))` است و تست webhook باید fake را فقط از طریق transaction در دسترس بگذارد. (۲) gramjs قبل از `invoke()` حتماً `await client.connect()` می‌خواهد (وگرنه `Cannot send requests while disconnected` → فوراً 502) — در `requestQrLogin`/`pollQrLogin`/`loadClient` publisher اضافه شده؛ فایک‌های تست با `connect?.()` پوشش داده می‌شوند. همچنین `GET /api/admin/webhook` حالا زنده `getWebhookInfo` می‌زند و `registered` واقعی تلگرام را برمی‌گرداند (پرچم env به‌تنهایی چیزی را ثابت نمی‌کند).
 - `src/domain/publish-policy.mjs`: گارد مشترک `buildPublishCommand` (state، مقصد کانالی، هویت owner، اثبات send-as تازه) که dispatcher و publisher هر دو از آن عبور می‌کنند.
 - `db/migrations/202612010003_flow.sql`, `db/migrate.mjs`: migration سوم + runner سه‌نسخه‌ای.
-- `tests/`: ۷۹ تست شامل `flow-integration.test.mjs` (E2E PGlite)، `mtproto-flow.test.mjs` (مراحل ورود QR stateless/codec/service/publisher/setWebhook با fake) و `admin-http.test.mjs` (مسیرهای webhook + QR owner-login). برخی integrationها با PGlite ایزوله‌اند، نه Supabase واقعی.
+- `tests/`: **۸۲ تست** شامل `flow-integration.test.mjs` (E2E PGlite)، `mtproto-flow.test.mjs` (مراحل ورود QR stateless/codec/service/publisher/setWebhook با fake؛ فایک client الزام `connect` قبل از `invoke` را assert می‌کند)، `admin-http.test.mjs` (webhook + QR owner-login؛ fake repository متد transaction-only را فقط از طریق `transaction` می‌دهد)، `admin-vercel-function.test.mjs` (assertion ممنوعیت rewrite عمومی `/api`). برخی integrationها با PGlite ایزوله‌اند، نه Supabase واقعی.
 
-## ۶. کارهای باقی‌مانده، ترتیب پیشنهادی
+## ۶. کارهای باقی‌مانده — **اولویت فعلی مالک: (۱) جواب `/start` در تلگرام  (۲) QR و انتشار سلف**
 
-1. **ورود Owner با QR از پنل** (serverless، بدون VPS و بدون ثبت API): دکمهٔ «نمایش کد QR ورود» → اسکن با تلفن اصلی → نشست فقط در Vault. (`TELEGRAM_API_ID/HASH` در Vercel اختیاری است؛ فقط اگر مالک جفت خودش را بخواهد.)
-3. **فعال‌سازی webhook با دکمهٔ پنل** (پس از اطمینان از `TELEGRAM_WEBHOOK_ENABLED=1` و secret): سپس `/start` واقعی، منو، consent و دریافت محتوا را با `@crush_sh_bot` آزمایش کنید.
-4. **تنظیم مقاصد از پنل**: `getChat`/`getChatMember` برای گروه staging و کانال مقصد؛ سپس ادمین‌های تلگرام. (known_chats در بازسازی DB صفر شد — ابتدا یک پیام به بات بفرستید.)
-5. **انتشار staging**: publish واقعی روی کانال مقصد؛ بررسی `channels.getSendAs`/`send_as=channel`/`drop_author`؛ `FLOOD_WAIT` رعایت و timeout به `PUBLISH_UNCERTAIN` (retry کور ممنوع). تخلیه با cron روزانه یا دکمهٔ «تخلیهٔ صف».
-6. **آزمون حذف/آلبوم/رسانه**: `/delete` با لینک مقصد، آلبوم و media matrix.
-7. **امنیت و عملیات**: security review مستقل، backup/restore، monitoring، rollback و revoke؛ سپس merge PR #2 و rollout تدریجی با مجوز Owner. (worker اختیاری VPS فقط در صورت نیاز به drain لحظه‌ای.)
+1. **[اول] تشخیص سکوت بات با runbook بخش ۳٫الف** — اول فیلد `enabled` از `GET /api/admin/webhook` و ناسازگاری `'1'`/`'true'` با runtime را بررسی کنید؛ بعد audit → updates → jobs. رفعِ همان یک قدم احتمالاً کل مسئله را باز می‌کند.
+2. **[دوم] تفکیک خطای QR:** کد خطای مجزا برای فاز `connect` در `requestQrLogin`/`pollQrLogin` (جزئیات در ۳٫الف ب) + در صورت تأیید `useWSS:false` یا مسیر اتصال جایگزین؛ فقط بعد از دیدن کد خطای جدید تصمیم بگیرید. (`TELEGRAM_API_ID/HASH` در Vercel اختیاری است؛ پیش‌فرض جفت Desktop.)
+3. **پس از ورود QR:** انتشار سلف (`loadClient` → `client.invoke(startChannelMessagesCopy(...))`) و `sendAsAdmin = channel`؛ اولین پاسخ واقعی بات (`/start` و پیام خوش‌آمد) را در تلگرام ببینید — راستی‌آزمایی از داخل sandbox با curl به vercel.app ممکن نیست؛ از پنل/network انجام دهید.
+4. **فعال‌سازی webhook با دکمهٔ پنل** (دراپ‌اون تلگرام باید از «Disable» به «Enable» تبدیل شود): سپس `GET /api/admin/webhook` باید `registered: true` و `pendingUpdateCount: 0` و `liveState: ok` بدهد و ردیف `webhook.enable` در `app_private.audit_events` موجود باشد؛ بعد `/start` واقعی، منو، consent و دریافت محتوا را با `@crush_sh_bot` آزمایش کنید.
+5. **تنظیم مقاصد از پنل**: `getChat`/`getChatMember` برای گروه staging و کانال مقصد (chat id دستی هم می‌پذیرد)؛ سپس ادمین‌های تلگرام. (`known_chats` در بازسازی DB صفر شد — بعد از درست‌شدن webhook یک پیام به بات بفرستید.)
+6. **انتشار staging**: publish واقعی روی کانال مقصد؛ بررسی `channels.getSendAs`/`send_as=channel`/`drop_author`؛ `FLOOD_WAIT` رعایت و timeout به `PUBLISH_UNCERTAIN` (retry کور ممنوع). تخلیه با cron روزانه یا دکمهٔ «تخلیهٔ صف».
+7. **آزمون حذف/آلبوم/رسانه**: `/delete` با لینک مقصد، آلبوم و media matrix.
+8. **امنیت و عملیات**: security review مستقل، backup/restore، monitoring، rollback و revoke؛ سپس rollout تدریجی با مجوز Owner. (worker اختیاری VPS فقط در صورت نیاز به drain لحظه‌ای.)
 ## ۷. تست و شواهد
 
-آخرین اجرای محلی (این جلسه، پس از معماری فقط-Vercel): `npm ci`، `npm test` **۷۹/۷۹ موفق**؛ `npm audit` **صفر آسیب‌پذیری** (شامل `telegram@2.26.22`). پوشش: migrationهای ۱–۳ با PGlite، E2E جریان کاربر (رضایت→اینتیک→تصمیم→انتشار مسدود→نرخ→نشست owner)، state machine ورود Owner، گردش publish با fake MTProto (send-as/هویت/FLOOD_WAIT)، relay بدون افشای session، webhook با stub، تصمیم اتمیک و rollback. smoke سرور dev: UI و routeهای جدید پاسخ درست دادند. این نتایج تست زندهٔ Telegram، تست load، ممیزی امنیتی مستقل یا اثبات سازگاری runtime تولید نیست.
+آخرین اجرای محلی (این جلسه، پس از PR پنجم): `npm ci`، `npm test` **۸۲/۸۲ موفق**؛ `npm audit` **صفر آسیب‌پذیری** (شامل `telegram@2.26.22`). پوشش: migrationهای ۱–۳ با PGlite، E2E جریان کاربر (رضایت→اینتیک→تصمیم→انتشار مسدود→نرخ→نشست owner)، state machine ورود Owner (با الزام connect-before-invoke در فایک‌ها)، گردش publish با fake MTProto (send-as/هویت/FLOOD_WAIT)، relay بدون افشای session، webhook با stub transaction-only، تصمیم اتمیک و rollback، assertion ممنوعیت rewrite عمومی `/api`. smoke سرور dev: UI و routeهای جدید پاسخ درست دادند. این نتایج تست زندهٔ Telegram، تست load، ممیزی امنیتی مستقل یا اثبات سازگاری runtime تولید نیست — **دو مشکل باز بخش ۳٫الف با تست محلی پوشش داده نمی‌شوند.**
 
 ```bash
 npm ci
@@ -114,6 +160,9 @@ npm run worker
 - تاریخچهٔ مهم: `063bf0e` اصلاح Vercel، `3a00864` مسیرهای nested Passkey، `46ddf18` اصلاح شناسهٔ مدیر برای token و route قطع، `af001f5` پایهٔ menu و تصمیم اتمیک و اصلاح session مقصد.
 - روی محیط کاری قبلی پس از بازسازی snapshot، Git محلی موقتاً روی base با فایل‌های untracked بود. پس از fetch از شاخهٔ جاری، فایل‌های tracked با remote مقایسه و بدون حذف محتوا index به commit remote همگام شد؛ سپس `af001f5` commit و به همان شاخه push شد. از reset مخرب/تعویض شاخه برای ادامه استفاده نکنید.
 - GitHub connector قبلاً unsupported بود، ولی `git` و `gh` با اتصال پیکربندی‌شده کار کردند. credential/PAT از کاربر درخواست نکنید. وضعیت connectorهای متصل ممکن است تغییر کند.
+- **تاریخچهٔ PRهای این جلسه (همه merge شده‌اند):** PR #2 (`abf9e05` — QR، flow، معماری فقط-Vercel) → PR #3 (`b6f218f` — `listDestinationBindings` + rewrite عمومی که API را شکست) → PR #4 (`22a9493` — rewrite پیشوندی، دارک‌مود، پیام خوش‌آمد، «دریافت پیام») → PR #5 (`38e1f0c`/merge `1c511d1` — transaction کردن appendAuditها، GET /webhook زنده، `connect()` در QR/publisher). رشتهٔ commit شاخه: `…254da43…e24e364` → `39e922d` → `3681a03` → `723e957` → `38e1f0c`.
+- **حادثهٔ بازگیت (حل‌شده، الگوی بازیابی):** وسط جلسه HEAD محلی به base `75587e1` reset شد و `node_modules` پاک شد (یک رویداد). الگوی درست: `git fetch` → `git diff origin/<branch> --stat` برای دیدن فایل‌های ازدست‌رفته → `git reset origin/<branch>` (index+HEAD به remote، کار‌درخت حفظ) → بازسازی/commit مجدد. هرگز `git reset --hard` بدون مقایسه با remote. بعد از هر reset هم `npm ci` لازم است.
+- **quirkهای ابزار:** `gh pr create` با backticks در body متن را خراب می‌کند → از `--body-file` با heredoc نقل‌قول‌دار استفاده کنید؛ `gh pr edit --body-file` با خطای GraphQL در پروژه‌ها می‌شکند → با REST `gh api -X PATCH`؛ `gh pr merge --merge` ممکن است exit0 بی‌صدا بدهد → state را با `gh pr view --json state` تأیید کنید؛ `execute_query` Supabase فقط **آخرین statement** را برمی‌گرداند (هر query جدا اجرا شود) و به `project_ref: tngkizgsaczmixbfbgml` و schema کامل `app_private.` نیاز دارد؛ curl/fetch_page به هر `vercel.app` از sandbox = `SSL_ERROR_SYSCALL` (بدون استثنا).
 
 ## ۹. هشدار دربارهٔ اسناد تاریخی
 

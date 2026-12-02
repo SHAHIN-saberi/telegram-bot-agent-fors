@@ -8,16 +8,19 @@ import { createPostgresPoolFromEnvironment } from '../src/repositories/postgres-
 export const CORE_MIGRATION_VERSION = '202612010001_core';
 export const RUNTIME_ROLE_MIGRATION_VERSION = '202612010002_runtime_role';
 export const FLOW_MIGRATION_VERSION = '202612010003_flow';
+export const DRAIN_CRON_MIGRATION_VERSION = '202612020001_drain_cron';
 const SUPPORTED_MIGRATION_VERSIONS = new Set([
   CORE_MIGRATION_VERSION,
   RUNTIME_ROLE_MIGRATION_VERSION,
   FLOW_MIGRATION_VERSION,
+  DRAIN_CRON_MIGRATION_VERSION,
 ]);
 const ADVISORY_LOCK_ID = '72819430001234';
 const CHECKSUM_PLACEHOLDER = '__MIGRATION_SHA256__';
 const MIGRATION_PATH = new URL('./migrations/202612010001_core.sql', import.meta.url);
 const RUNTIME_ROLE_MIGRATION_PATH = new URL('./migrations/202612010002_runtime_role.sql', import.meta.url);
 const FLOW_MIGRATION_PATH = new URL('./migrations/202612010003_flow.sql', import.meta.url);
+const DRAIN_CRON_MIGRATION_PATH = new URL('./migrations/202612020001_drain_cron.sql', import.meta.url);
 
 function migrationError(code = 'MIGRATION_DATABASE_ERROR') {
   return new ApplicationError(code, 503);
@@ -223,10 +226,16 @@ export async function runRuntimeRoleMigration(client, template, runtimePassword)
 }
 
 /**
- * Apply the incremental flow migration. It requires both earlier migrations because it
- * grants on the runtime role and extends core tables.
+ * Apply one incremental migration after the earlier ones. The DDL and its ledger row commit
+ * together under the shared advisory lock. `requiredExtensions` is checked only when the
+ * migration still has to be applied, so an already-applied migration stays verifiable even
+ * if an extension is later removed.
  */
-export async function runFlowMigration(client, template) {
+async function runIncrementalMigration(client, template, {
+  version,
+  requiredVersions,
+  requiredExtensions = [],
+}) {
   if (!client || typeof client.query !== 'function') throw new TypeError('A PostgreSQL client is required');
   const rendered = renderCoreMigration(template);
   let transactionOpen = false;
@@ -245,26 +254,35 @@ export async function runFlowMigration(client, template) {
     if (rows.some((row) => !SUPPORTED_MIGRATION_VERSIONS.has(row.version))) {
       throw new ApplicationError('MIGRATION_SEQUENCE_UNSUPPORTED', 409);
     }
-    if (!rows.some((row) => row.version === CORE_MIGRATION_VERSION)
-        || !rows.some((row) => row.version === RUNTIME_ROLE_MIGRATION_VERSION)) {
+    if (requiredVersions.some((required) => !rows.some((row) => row.version === required))) {
       throw new ApplicationError('MIGRATION_SEQUENCE_UNSUPPORTED', 409);
     }
 
-    const applied = rows.find((row) => row.version === FLOW_MIGRATION_VERSION);
+    const applied = rows.find((row) => row.version === version);
     if (applied) {
       if (!Buffer.from(applied.checksum).equals(rendered.checksum)) {
         throw new ApplicationError('MIGRATION_CHECKSUM_MISMATCH', 409);
       }
       outcome = 'already_applied';
     } else {
+      if (requiredExtensions.length > 0) {
+        const extensions = await safeQuery(client, `
+          select extname from pg_catalog.pg_extension where extname = any($1::text[])
+        `, [requiredExtensions]);
+        const installed = new Set((extensions.rows ?? []).map((row) => row.extname));
+        if (requiredExtensions.some((extension) => !installed.has(extension))) {
+          throw new ApplicationError('MIGRATION_EXTENSION_REQUIRED', 409);
+        }
+      }
       try {
+        // No parameters are used. PostgreSQL executes the statements inside this open transaction.
         await client.query(rendered.sql);
       } catch {
         throw migrationError('MIGRATION_FAILED');
       }
       const verified = await safeQuery(client, `
         select checksum from app_private.schema_migrations where version = $1
-      `, [FLOW_MIGRATION_VERSION]);
+      `, [version]);
       if (verified.rows.length !== 1
           || !Buffer.from(verified.rows[0].checksum).equals(rendered.checksum)) {
         throw new ApplicationError('MIGRATION_CHECKSUM_MISMATCH', 409);
@@ -290,14 +308,42 @@ export async function runFlowMigration(client, template) {
   return outcome;
 }
 
+/**
+ * Apply the incremental flow migration. It requires both earlier migrations because it
+ * grants on the runtime role and extends core tables.
+ */
+export async function runFlowMigration(client, template) {
+  return runIncrementalMigration(client, template, {
+    version: FLOW_MIGRATION_VERSION,
+    requiredVersions: [CORE_MIGRATION_VERSION, RUNTIME_ROLE_MIGRATION_VERSION],
+  });
+}
+
+/**
+ * Apply the pg_cron/pg_net drain scheduler. It only creates the Vault accessors and the
+ * scheduling function; the token and the job itself are added by the operator afterwards.
+ * Both extensions must already be enabled in the Supabase dashboard.
+ */
+export async function runDrainCronMigration(client, template) {
+  return runIncrementalMigration(client, template, {
+    version: DRAIN_CRON_MIGRATION_VERSION,
+    requiredVersions: [
+      CORE_MIGRATION_VERSION,
+      RUNTIME_ROLE_MIGRATION_VERSION,
+      FLOW_MIGRATION_VERSION,
+    ],
+    requiredExtensions: ['pg_cron', 'pg_net'],
+  });
+}
+
 async function main(arguments_) {
   if (arguments_.includes('--help')) {
-    console.log('Dry run: npm run db:migrate. Apply only with --apply, MIGRATION_APPROVAL=telegram-bot-poc, MIGRATION_DATABASE_URL, and (on first role setup) PANEL_DATABASE_RUNTIME_PASSWORD.');
+    console.log('Dry run: npm run db:migrate. Apply only with --apply, MIGRATION_APPROVAL=telegram-bot-poc, MIGRATION_DATABASE_URL, and (on first role setup) PANEL_DATABASE_RUNTIME_PASSWORD. The drain cron migration also needs the pg_cron and pg_net extensions enabled in Supabase.');
     return;
   }
   if (!arguments_.includes('--apply')) {
     console.log('Dry run only: no database connection or changes made.');
-    console.log('Apply only after review, with MIGRATION_APPROVAL=telegram-bot-poc, MIGRATION_DATABASE_URL, and --apply. PANEL_DATABASE_RUNTIME_PASSWORD is required only for first role setup.');
+    console.log('Apply only after review, with MIGRATION_APPROVAL=telegram-bot-poc, MIGRATION_DATABASE_URL, and --apply. PANEL_DATABASE_RUNTIME_PASSWORD is required only for first role setup. The drain cron migration also needs the pg_cron and pg_net extensions enabled in Supabase.');
     return;
   }
   if (arguments_.length !== 1 || process.env.MIGRATION_APPROVAL !== 'telegram-bot-poc') {
@@ -312,6 +358,7 @@ async function main(arguments_) {
   const template = await readFile(MIGRATION_PATH, 'utf8');
   const runtimeRoleTemplate = await readFile(RUNTIME_ROLE_MIGRATION_PATH, 'utf8');
   const flowTemplate = await readFile(FLOW_MIGRATION_PATH, 'utf8');
+  const drainCronTemplate = await readFile(DRAIN_CRON_MIGRATION_PATH, 'utf8');
   const pool = await createPostgresPoolFromEnvironment({
     ...process.env,
     DATABASE_URL: migrationDatabaseUrl,
@@ -322,6 +369,7 @@ async function main(arguments_) {
     const coreOutcome = await runCoreMigration(client, template);
     const runtimeRoleOutcome = await runRuntimeRoleMigration(client, runtimeRoleTemplate, runtimePassword);
     const flowOutcome = await runFlowMigration(client, flowTemplate);
+    const drainCronOutcome = await runDrainCronMigration(client, drainCronTemplate);
     console.log(coreOutcome === 'applied'
       ? 'Core migration applied.'
       : 'Core migration already applied with matching checksum.');
@@ -331,6 +379,9 @@ async function main(arguments_) {
     console.log(flowOutcome === 'applied'
       ? 'Flow migration applied.'
       : 'Flow migration already applied with matching checksum.');
+    console.log(drainCronOutcome === 'applied'
+      ? 'Drain cron migration applied. Store the CRON_SECRET and schedule the job next.'
+      : 'Drain cron migration already applied with matching checksum.');
   } finally {
     client?.release();
     await pool.end().catch(() => {});
@@ -341,6 +392,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   main(process.argv.slice(2)).catch((error) => {
     const code = error instanceof ApplicationError ? error.code : 'MIGRATION_FAILED';
     console.error(`Database migration not completed (${code}).`);
+    if (code === 'MIGRATION_EXTENSION_REQUIRED') {
+      console.error('Enable the pg_cron and pg_net extensions in the Supabase dashboard, then run it again.');
+    }
     process.exitCode = 1;
   });
 }

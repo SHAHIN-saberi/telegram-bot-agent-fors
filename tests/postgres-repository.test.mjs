@@ -180,7 +180,7 @@ test('known-chat reads map PostgreSQL bigint values without precision loss', asy
   assert.match(poolCalls[0].sql, /where chat_id = \$1::bigint/);
 });
 
-test('destination transaction clears stale send-as evidence and appends safe audit JSON', async () => {
+test('destination transaction stores the configured send-as peer and appends safe audit JSON', async () => {
   const { pool, clientCalls } = makePool();
   const repository = new PostgresRepository({ pool });
   await repository.transaction(async (transaction) => {
@@ -190,6 +190,8 @@ test('destination transaction clears stale send-as evidence and appends safe aud
       chatId: '-100123',
       changedBy: ADMIN_ID,
       verifiedAt: '2026-12-01T10:00:00.000Z',
+      mtprotoPeerId: '@example_channel',
+      sendAsVerifiedAt: '2026-12-01T10:00:00.000Z',
     });
     await transaction.appendAudit({
       actorAdminId: ADMIN_ID,
@@ -200,11 +202,50 @@ test('destination transaction clears stale send-as evidence and appends safe aud
     });
   });
   const destination = clientCalls.find(({ sql }) => sql.startsWith('insert into app_private.destination_bindings'));
-  assert.match(destination.sql, /values \(\$1, \$2, \$3::bigint, \$4::uuid, \$5::timestamptz, null, null\)/);
+  assert.match(destination.sql, /values \(\$1, \$2, \$3::bigint, \$4::uuid, \$5::timestamptz, \$6, \$7::timestamptz\)/);
+  assert.match(destination.sql, /mtproto_peer_id = excluded\.mtproto_peer_id/);
   assert.equal(destination.parameters[2], '-100123');
+  assert.equal(destination.parameters[5], '@example_channel');
+  assert.equal(destination.parameters[6], '2026-12-01T10:00:00.000Z');
   const audit = clientCalls.find(({ sql }) => sql.startsWith('insert into app_private.audit_events'));
   assert.equal(audit.parameters[0], ADMIN_ID);
   assert.equal(audit.parameters[4], JSON.stringify({ chatId: '-100123', chatType: 'channel' }));
+});
+
+test('destination send-as peer and its verification time must be set or cleared together', async () => {
+  const { pool, clientCalls } = makePool();
+  const repository = new PostgresRepository({ pool });
+  const base = {
+    environment: 'staging',
+    purpose: 'publish',
+    chatId: '-100123',
+    changedBy: ADMIN_ID,
+    verifiedAt: '2026-12-01T10:00:00.000Z',
+  };
+
+  // A moderation destination carries neither.
+  await repository.transaction((transaction) => transaction.upsertDestination({
+    ...base, purpose: 'moderation',
+  }));
+  const moderation = clientCalls.find(({ sql }) => sql.startsWith('insert into app_private.destination_bindings'));
+  assert.equal(moderation.parameters[5], null);
+  assert.equal(moderation.parameters[6], null);
+
+  // Half-configured pairs would violate the table CHECK; they are refused before SQL.
+  const countInserts = () => clientCalls.filter(
+    ({ sql }) => sql.startsWith('insert into app_private.destination_bindings'),
+  ).length;
+  const before = countInserts();
+  await assert.rejects(repository.transaction((transaction) => transaction.upsertDestination({
+    ...base, mtprotoPeerId: '@example_channel',
+  })), { code: 'INVALID_STORAGE_INPUT' });
+  await assert.rejects(repository.transaction((transaction) => transaction.upsertDestination({
+    ...base, sendAsVerifiedAt: '2026-12-01T10:00:00.000Z',
+  })), { code: 'INVALID_STORAGE_INPUT' });
+  await assert.rejects(repository.transaction((transaction) => transaction.upsertDestination({
+    ...base, mtprotoPeerId: 'has space', sendAsVerifiedAt: '2026-12-01T10:00:00.000Z',
+  })), { code: 'INVALID_STORAGE_INPUT' });
+  assert.equal(countInserts(), before, 'invalid input must not reach the database');
 });
 
 test('audit rejects secret-bearing metadata before issuing SQL', async () => {

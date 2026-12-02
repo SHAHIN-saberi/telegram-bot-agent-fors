@@ -34,12 +34,20 @@ export function createOwnerSessionService({
     return clientFactory;
   }
 
+  // The repository returns { status, ownerUserId, hasSession, ... } — there is no
+  // `connected` boolean. Reading `session.connected` made the panel report every
+  // session as disconnected and skipped the Telegram-side revoke on disconnect.
+  function isConnected(session) {
+    return session?.status === 'connected' && session.hasSession === true;
+  }
+
   function toStatus(session) {
+    const connected = isConnected(session);
     return Object.freeze({
-      status: session?.connected === true ? 'connected' : 'disconnected',
-      connected: session?.connected === true,
-      ownerUserId: session?.connected === true ? String(session.ownerUserId) : null,
-      connectedAt: session?.connected === true && session.connectedAt
+      status: connected ? 'connected' : 'disconnected',
+      connected,
+      ownerUserId: connected ? String(session.ownerUserId) : null,
+      connectedAt: connected && session.connectedAt
         ? new Date(session.connectedAt).toISOString() : null,
       loginConfigured,
     });
@@ -110,7 +118,7 @@ export function createOwnerSessionService({
 
     async revokeAndDisconnect() {
       const session = await repository.transaction((tx) => tx.getOwnerSession());
-      if (!session || session.connected !== true) {
+      if (!isConnected(session)) {
         await repository.transaction((tx) =>
           tx.disconnectOwnerSession({ status: 'disconnected', disconnectedAt: now() }));
         return toStatus(null);

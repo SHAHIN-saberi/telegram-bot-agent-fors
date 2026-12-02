@@ -59,6 +59,14 @@ const errorText = new Map([
   ['OWNER_QR_FAILED', 'ساخت یا تأیید QR ناموفق بود؛ دوباره تلاش کنید.'],
   ['MTProto_NOT_CONFIGURED', 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID/HASH را در Vercel بررسی کنید.'],
   ['MTProto_API_CREDENTIALS_INVALID', 'کلاینت MTProto رد شد؛ TELEGRAM_API_ID و TELEGRAM_API_HASH معتبر در Vercel تنظیم کنید.'],
+  ['MTProto_CLIENT_UNAVAILABLE', 'کلاینت MTProto روی سرور ساخته نشد؛ نسخهٔ Node یا بستهٔ telegram را بررسی کنید.'],
+  ['MTProto_CONNECT_FAILED', 'اتصال به سرورهای تلگرام برقرار نشد؛ کمی بعد دوباره تلاش کنید.'],
+  ['MTProto_RPC_FAILED', 'تلگرام به درخواست ورود پاسخ نامعتبر داد؛ دوباره کد QR بسازید.'],
+  ['PUBLISH_PREFLIGHT_FAILED', 'پیش‌نیازهای انتشار تأیید نشد؛ پرونده در صف می‌ماند و دوباره تلاش می‌شود.'],
+  ['PUBLISH_PEER_UNRESOLVED', 'کانال مقصد در نشست Owner شناسایی نشد؛ مقصد را بررسی کنید.'],
+  ['INVALID_STORAGE_INPUT', 'مقدار واردشده معتبر نیست.'],
+  ['WEBHOOK_NOT_CONFIGURED', 'Webhook در محیط سرور فعال نیست.'],
+  ['WEBHOOK_UNAVAILABLE', 'Webhook موقتاً در دسترس نیست.'],
   ['WEBHOOK_SECRET_MISSING', 'رمز Webhook در محیط سرور تنظیم نشده است؛ فعال‌سازی ممکن نیست.'],
   ['WEBHOOK_REGISTRATION_FAILED', 'تلگرام Webhook را ثبت نکرد؛ کمی بعد دوباره تلاش کنید.'],
   ['SEND_AS_CHANNEL_REQUIRED', 'ارسال به‌عنوان کانال تأیید نشد؛ مقصد را بررسی کنید.'],
@@ -520,6 +528,10 @@ async function refreshWebhookStatus() {
       enable.hidden = false;
       disable.hidden = true;
     }
+    if (typeof hook.lastError === 'string' && hook.lastError.length > 0) {
+      label.textContent += ` · آخرین خطای تلگرام: ${hook.lastError.slice(0, 120)}`;
+      label.classList.add('is-warning');
+    }
   } catch {
     document.getElementById('webhook-status').textContent = '—';
   }
@@ -561,8 +573,10 @@ document.getElementById('drain-queue').addEventListener('click', async (event) =
   setBusy(button, true, 'در حال تخلیه…');
   try {
     const result = await api('/api/admin/drain', { method: 'POST', body: {} });
-    const processed = Number(result.processed ?? 0);
-    showToast(processed > 0 ? `صف تخلیه شد: ${processed} مورد.` : 'صف خالی بود؛ چیزی برای تخلیه نبود.');
+    const claimed = Number(result.claimed ?? result.processed ?? 0);
+    showToast(claimed > 0
+      ? `صف تخلیه شد: ${claimed} مورد (${Number(result.completed ?? 0)} تکمیل، ${Number(result.deferred ?? 0)} تعویق، ${Number(result.failed ?? 0)} ناموفق، ${Number(result.uncertain ?? 0)} نامطمئن).`
+      : 'صف خالی بود؛ چیزی برای تخلیه نبود.');
   } catch (error) {
     showToast(describeError(error), true);
   } finally {
@@ -789,17 +803,18 @@ async function refreshTelegramAdmins() {
     list.replaceChildren(...admins.map((admin) => {
       const row = el('li');
       const main = el('div', 'data-main');
+      // The repository returns { userId, label, active, updatedAt }.
       main.append(
-        el('strong', null, admin.displayName || `کاربر ${admin.telegramUserId}`),
-        el('span', 'data-meta', `شناسه: ${admin.telegramUserId} · ${admin.active ? 'فعال' : 'غیرفعال'}`),
+        el('strong', null, admin.label || `کاربر ${admin.userId}`),
+        el('span', 'data-meta', `شناسه: ${admin.userId} · ${admin.active ? 'فعال' : 'غیرفعال'}`),
       );
       const remove = el('button', 'button button-outline button-danger button-compact', 'حذف');
       remove.type = 'button';
       remove.addEventListener('click', async () => {
-        if (!window.confirm(`مدیر ${admin.telegramUserId} حذف شود؟`)) return;
+        if (!window.confirm(`مدیر ${admin.userId} حذف شود؟`)) return;
         try {
           await ensureFreshStepUp();
-          await api(`/api/admin/telegram-admins/${admin.telegramUserId}`, { method: 'DELETE' });
+          await api(`/api/admin/telegram-admins/${admin.userId}`, { method: 'DELETE' });
           showToast('مدیر حذف شد.');
           await refreshTelegramAdmins();
         } catch (error) {
@@ -948,7 +963,10 @@ document.getElementById('owner-login-form').addEventListener('submit', async (ev
     setOwnerLoginPhase('qr');
     document.getElementById('owner-control-hint').textContent = '';
     stopOwnerQrPoll();
-    ownerQrPollTimer = setInterval(() => { void pollOwnerQr(); }, 2500);
+    // Telegram's login token lives about 30 s and every poll opens a fresh
+    // connection; 10 s keeps the QR scannable while cutting the load 4x
+    // (GramJS itself waits 30 s between exports).
+    ownerQrPollTimer = setInterval(() => { void pollOwnerQr(); }, 10_000);
     showToast('کد QR ساخته شد؛ با تلفن اصلی اسکن کنید.');
   } catch (error) {
     showToast(describeError(error), true);

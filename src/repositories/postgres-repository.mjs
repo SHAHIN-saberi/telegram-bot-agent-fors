@@ -1492,18 +1492,36 @@ class PostgresTransaction {
         || !['publish', 'moderation'].includes(selection?.purpose)) {
       throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
     }
+    // The send-as peer is part of the destination configuration: the publisher
+    // refuses to post when it is missing. The table constraint requires the peer
+    // and its verification timestamp to be set (or cleared) together.
+    const mtprotoPeerId = selection?.mtprotoPeerId ?? null;
+    if (mtprotoPeerId !== null
+        && (typeof mtprotoPeerId !== 'string' || mtprotoPeerId.length < 1
+          || mtprotoPeerId.length > 256 || /\s/.test(mtprotoPeerId))) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const rawSendAsVerifiedAt = selection?.sendAsVerifiedAt ?? null;
+    if ((mtprotoPeerId === null) !== (rawSendAsVerifiedAt === null)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const sendAsVerifiedAt = rawSendAsVerifiedAt === null
+      ? null : normalizeTimestamp(rawSendAsVerifiedAt);
     await this.#query(`
       insert into app_private.destination_bindings (
         environment, purpose, chat_id, changed_by, verified_at, mtproto_peer_id, send_as_verified_at
-      ) values ($1, $2, $3::bigint, $4::uuid, $5::timestamptz, null, null)
+      ) values ($1, $2, $3::bigint, $4::uuid, $5::timestamptz, $6, $7::timestamptz)
       on conflict (environment, purpose) do update set
         chat_id = excluded.chat_id,
         changed_by = excluded.changed_by,
         verified_at = excluded.verified_at,
-        mtproto_peer_id = null,
-        send_as_verified_at = null,
+        mtproto_peer_id = excluded.mtproto_peer_id,
+        send_as_verified_at = excluded.send_as_verified_at,
         updated_at = now()
-    `, [selection.environment, selection.purpose, chatId, actorId, verifiedAt]);
+    `, [
+      selection.environment, selection.purpose, chatId, actorId, verifiedAt,
+      mtprotoPeerId, sendAsVerifiedAt,
+    ]);
   }
 
   async appendAudit(event) {

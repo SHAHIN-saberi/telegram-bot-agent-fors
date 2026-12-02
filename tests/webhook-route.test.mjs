@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from '../server.mjs';
 import { createTelegramWebhookHandler } from '../src/http/telegram-webhook.mjs';
-import { createTelegramWebhookRuntime } from '../src/runtime/telegram-webhook-runtime.mjs';
+import {
+  createTelegramWebhookRuntime,
+  toPublicWebhookHealth,
+} from '../src/runtime/telegram-webhook-runtime.mjs';
 import { createTelegramWebhookSecret } from '../src/security/webhook-secret.mjs';
 
 async function withServer(handler, fn) {
@@ -150,14 +153,41 @@ test('webhook rejects wrong content type, malformed JSON and oversize bodies wit
 });
 
 test('runtime leaves webhook disabled by default and refuses incomplete secret configuration', async () => {
-  const disabled = await createTelegramWebhookRuntime({});
-  assert.equal(disabled.enabled, false);
-  assert.equal(disabled.handler, null);
-  await disabled.close();
+  for (const env of [{}, { TELEGRAM_WEBHOOK_ENABLED: 'false' }, { TELEGRAM_WEBHOOK_ENABLED: '0' }]) {
+    const disabled = await createTelegramWebhookRuntime(env);
+    assert.equal(disabled.enabled, false);
+    assert.equal(disabled.handler, null);
+    assert.deepEqual(await disabled.health(), {
+      enabled: false,
+      registered: false,
+      pendingUpdateCount: null,
+      liveState: 'disabled',
+    });
+    await disabled.close();
+  }
 
-  await assert.rejects(createTelegramWebhookRuntime({ TELEGRAM_WEBHOOK_ENABLED: 'true' }), {
-    code: 'WEBHOOK_CONFIGURATION_INVALID',
+  // Every explicit truthy spelling is accepted and reaches the secret check,
+  // which is where a flag-only environment stops.
+  for (const flag of ['true', '1', 'TRUE', ' yes ', 'on']) {
+    await assert.rejects(createTelegramWebhookRuntime({ TELEGRAM_WEBHOOK_ENABLED: flag }), {
+      code: 'WEBHOOK_CONFIGURATION_INVALID',
+    }, `flag ${flag} must enable the runtime`);
+  }
+});
+
+test('public webhook probe exposes liveness only, never the Telegram queue state', () => {
+  assert.deepEqual(toPublicWebhookHealth({
+    enabled: true, registered: true, pendingUpdateCount: 42, liveState: 'ok',
+  }), { enabled: true, liveState: 'ok' });
+  assert.deepEqual(toPublicWebhookHealth({
+    enabled: false, registered: false, pendingUpdateCount: null, liveState: 'disabled',
+  }), { enabled: false, liveState: 'disabled' });
+  assert.deepEqual(toPublicWebhookHealth({ enabled: true, liveState: 'unavailable' }), {
+    enabled: true, liveState: 'unavailable',
   });
+  for (const unexpected of [undefined, null, {}, { enabled: 'true', liveState: 7 }]) {
+    assert.deepEqual(toPublicWebhookHealth(unexpected), { enabled: false, liveState: 'unknown' });
+  }
 });
 
 test('webhook route returns Allow for unsupported methods', async () => {

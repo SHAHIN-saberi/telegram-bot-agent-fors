@@ -207,6 +207,7 @@ test('webhook activation routes gate on session/CSRF/step-up and call Telegram w
   assert.equal(status.json.webhook.url, `${ORIGIN}/webhooks/telegram`);
   assert.equal(status.json.webhook.registered, true, 'status must reflect live Telegram state');
   assert.equal(status.json.webhook.liveState, 'ok');
+  assert.equal(status.json.webhook.lastError, null);
 
   const rejected = await invoke('POST', '/api/admin/webhook/enable', {
     headers: { origin: ORIGIN, cookie, 'content-type': 'application/json' },
@@ -224,7 +225,11 @@ test('webhook activation routes gate on session/CSRF/step-up and call Telegram w
   assert.equal(setCalls[0].token, '123456:active-bot-token');
   assert.equal(setCalls[0].input.url, `${ORIGIN}/webhooks/telegram`);
   assert.equal(setCalls[0].input.secretToken, env.TELEGRAM_WEBHOOK_SECRET);
-  assert.deepEqual(setCalls[0].input.allowedUpdates, ['message', 'channel_post', 'callback_query']);
+  // my_chat_member / chat_member are what make a newly added chat "known";
+  // without them no destination can be configured.
+  assert.deepEqual(setCalls[0].input.allowedUpdates, [
+    'message', 'callback_query', 'channel_post', 'my_chat_member', 'chat_member',
+  ]);
   assert.equal(audits[0].action, 'webhook.enable');
 
   const disabled = await invoke('POST', '/api/admin/webhook/disable', {
@@ -444,4 +449,156 @@ test('GET /api/admin/destinations uses the repository destination-bindings query
   assert.equal(result.json.ok, true);
   assert.equal(result.json.destinations.length, 1);
   assert.deepEqual(result.json.destinations[0], row);
+});
+
+function createStepUpHarness(adminId) {
+  const secrets = createSessionSecrets();
+  const sessionHash = hashSessionToken(secrets.sessionToken);
+  const csrfHash = hashCsrfToken(secrets.csrfToken);
+  const session = {
+    adminId,
+    username: 'operator',
+    role: 'superadmin',
+    active: true,
+    authLevel: 'full',
+    stepUpVerifiedAt: new Date().toISOString(),
+    mustRotateCredentials: false,
+    csrfTokenHash: csrfHash,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const authService = {
+    async requireFullSession() { return { sessionTokenHash: sessionHash, session }; },
+    async requireFreshStepUp() { return true; },
+  };
+  const botIntegrationService = {
+    async getStatus() { return { configured: false, status: 'not_configured' }; },
+  };
+  const cookie = `__Host-panel_session=${secrets.sessionToken}; __Host-panel_csrf=${secrets.csrfToken}`;
+  const authHeaders = {
+    origin: ORIGIN, cookie, 'content-type': 'application/json', 'x-csrf-token': secrets.csrfToken,
+  };
+  async function invoke(handler, method, url, { headers = {}, body } = {}) {
+    const result = {};
+    const req = { method, url, headers, body, resume() {} };
+    const res = {
+      writeHead(status, responseHeaders) { result.status = status; result.headers = responseHeaders; },
+      end(content) { result.body = content; },
+    };
+    await handler(req, res);
+    result.json = JSON.parse(result.body);
+    return result;
+  }
+  return { session, sessionHash, authService, botIntegrationService, authHeaders, invoke };
+}
+
+test('telegram-admin routes use the real repository contract and return the refreshed list', async () => {
+  const harness = createStepUpHarness('20000000-0000-4000-8000-000000000005');
+  const { session, sessionHash, authService, botIntegrationService, authHeaders, invoke } = harness;
+  const calls = [];
+  let admins = [];
+  const repository = {
+    async getAdminSession(receivedHash) {
+      return receivedHash.equals(sessionHash) ? session : null;
+    },
+    async transaction(work) {
+      return work({
+        // Regression: the route called upsertTelegramAdmin({ telegramUserId,
+        // displayName, createdBy }) and removeTelegramAdmin(), neither of which
+        // matches the repository, so add and remove both failed at runtime.
+        async upsertTelegramAdmin(input) {
+          calls.push(['upsert', input]);
+          admins = [{
+            userId: String(input.userId),
+            label: input.label,
+            active: true,
+            updatedAt: '2026-12-01T00:00:00.000Z',
+          }];
+        },
+        async deleteTelegramAdmin(input) {
+          calls.push(['delete', input]);
+          admins = admins.filter((admin) => admin.userId !== String(input.userId));
+          return true;
+        },
+        async listTelegramAdmins() {
+          calls.push(['list']);
+          return admins;
+        },
+      });
+    },
+  };
+  const handler = createAdminHandler({
+    authService, botIntegrationService, repository, config: CONFIG, env: {},
+  });
+
+  const added = await invoke(handler, 'POST', '/api/admin/telegram-admins', {
+    headers: authHeaders, body: { telegramUserId: '123456789', displayName: '  Chief Editor  ' },
+  });
+  assert.equal(added.status, 200);
+  assert.deepEqual(calls[0], ['upsert', {
+    userId: '123456789', label: 'Chief Editor', addedBy: session.adminId,
+  }]);
+  assert.deepEqual(added.json.admins, [{
+    userId: '123456789', label: 'Chief Editor', active: true, updatedAt: '2026-12-01T00:00:00.000Z',
+  }]);
+
+  calls.length = 0;
+  const derived = await invoke(handler, 'POST', '/api/admin/telegram-admins', {
+    headers: authHeaders, body: { telegramUserId: '987654321' },
+  });
+  assert.equal(derived.status, 200);
+  assert.deepEqual(calls[0], ['upsert', {
+    userId: '987654321', label: 'admin-987654321', addedBy: session.adminId,
+  }]);
+
+  calls.length = 0;
+  const removed = await invoke(handler, 'DELETE', '/api/admin/telegram-admins/123456789', {
+    headers: authHeaders,
+  });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(calls[0], ['delete', { userId: 123456789 }]);
+  assert.deepEqual(removed.json.admins, [{
+    userId: '987654321', label: 'admin-987654321', active: true, updatedAt: '2026-12-01T00:00:00.000Z',
+  }]);
+});
+
+test('POST /api/admin/drain reports and audits the real dispatcher summary', async () => {
+  const harness = createStepUpHarness('20000000-0000-4000-8000-000000000006');
+  const { session, sessionHash, authService, botIntegrationService, authHeaders, invoke } = harness;
+  const audits = [];
+  const completed = [];
+  let claims = 0;
+  const repository = {
+    async getAdminSession(receivedHash) {
+      return receivedHash.equals(sessionHash) ? session : null;
+    },
+    async transaction(work) {
+      return work({
+        async claimOutboxJob() {
+          claims += 1;
+          return claims === 1
+            ? { id: '30000000-0000-4000-8000-000000000001', jobType: 'reconcile', payload: {}, attempts: 1 }
+            : null;
+        },
+        async completeOutboxJob(input) { completed.push(input); },
+        async appendAudit(event) { audits.push(event); },
+      });
+    },
+  };
+  const handler = createAdminHandler({
+    authService, botIntegrationService, repository, config: CONFIG, env: {},
+  });
+
+  const drained = await invoke(handler, 'POST', '/api/admin/drain', { headers: authHeaders, body: {} });
+  assert.equal(drained.status, 200);
+  // Regression: the route audited `summary.processed`, which the dispatcher never
+  // returns, so every drain was recorded as 0 and the panel always said "queue empty".
+  assert.deepEqual(drained.json, {
+    ok: true, processed: 1, claimed: 1, completed: 1, deferred: 0, failed: 0, uncertain: 0,
+  });
+  assert.equal(completed.length, 1);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].action, 'outbox.drain');
+  assert.deepEqual(audits[0].metadata, {
+    claimed: 1, completed: 1, deferred: 0, failed: 0, uncertain: 0,
+  });
 });

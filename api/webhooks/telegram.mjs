@@ -1,4 +1,7 @@
-import { createTelegramWebhookRuntime } from '../../src/runtime/telegram-webhook-runtime.mjs';
+import {
+  createTelegramWebhookRuntime,
+  toPublicWebhookHealth,
+} from '../../src/runtime/telegram-webhook-runtime.mjs';
 
 const responseHeaders = Object.freeze({
   'cache-control': 'no-store, max-age=0',
@@ -20,10 +23,37 @@ async function getRuntime() {
   return runtimePromise;
 }
 
+/**
+ * GET/HEAD keep-alive probe. It initializes the runtime (and therefore the
+ * database pool) so the instance stays warm between Telegram updates, and it
+ * reports liveness for monitoring. It is strictly read-only: nothing is
+ * registered, deleted or drained here, so it needs no secret. The response is
+ * limited to `enabled` and `liveState`; queue state requires admin auth.
+ */
+async function handleProbe(req, res) {
+  if (typeof req.resume === 'function') req.resume();
+  try {
+    const runtime = await getRuntime();
+    if (!runtime.handler) {
+      respond(res, 503, { ok: false, error: 'WEBHOOK_NOT_CONFIGURED', webhook: { enabled: false } });
+      return;
+    }
+    const webhook = toPublicWebhookHealth(await runtime.health());
+    respond(res, 200, { ok: true, alive: true, webhook });
+  } catch {
+    respond(res, 503, { ok: false, error: 'WEBHOOK_UNAVAILABLE' });
+  }
+}
+
 export default async function telegramWebhook(req, res) {
-  if (req.method !== 'POST') {
+  const method = req.method ?? 'GET';
+  if (method === 'GET' || method === 'HEAD') {
+    await handleProbe(req, res);
+    return;
+  }
+  if (method !== 'POST') {
     if (typeof req.resume === 'function') req.resume();
-    respond(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { allow: 'POST' });
+    respond(res, 405, { error: 'METHOD_NOT_ALLOWED' }, { allow: 'GET, HEAD, POST' });
     return;
   }
 

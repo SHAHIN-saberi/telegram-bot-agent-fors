@@ -29,6 +29,39 @@ function mapMtprotoError(error) {
 }
 
 /**
+ * Failures raised before anything is sent are definite, not "uncertain": Telegram
+ * never saw a forward, so the submission must stay retryable instead of being
+ * frozen for manual review. Only the forward call itself may raise PUBLISH_UNCERTAIN.
+ */
+function mapPreflightError(error) {
+  if (error instanceof ApplicationError) return error;
+  const mapped = mapMtprotoError(error);
+  if (mapped.code === PUBLISH_UNCERTAIN) return publishError('PUBLISH_PREFLIGHT_FAILED', 503);
+  return mapped;
+}
+
+/**
+ * Resolve a Bot API chat id to an MTProto InputPeer. A fresh StringSession has an
+ * empty entity cache, so the first attempt goes over the network; if that fails
+ * the account's dialogs are loaded once to prime the cache and the lookup is
+ * retried before giving up.
+ */
+async function resolveInputPeer(client, chatId) {
+  const numeric = Number(chatId);
+  if (!Number.isSafeInteger(numeric)) throw publishError('PUBLISH_PEER_UNRESOLVED', 503);
+  if (typeof client.getInputEntity !== 'function') {
+    throw publishError('PUBLISH_PEER_UNRESOLVED', 503);
+  }
+  try {
+    return await client.getInputEntity(numeric);
+  } catch (error) {
+    if (typeof client.getDialogs !== 'function') throw error;
+    await client.getDialogs({ limit: 100 });
+    return client.getInputEntity(numeric);
+  }
+}
+
+/**
  * Deterministic Telegram random_id values: stable per (submission, media index)
  * so a retry after an ambiguous result reuses the same ids and Telegram
  * deduplicates the duplicate forward instead of posting twice.
@@ -118,18 +151,32 @@ export function createMtprotoPublisher({
     if (!clientPromise) {
       connectedOwnerUserId = session.ownerUserId;
       clientPromise = (async () => {
-        const client = await clientFactory({
-          apiId,
-          apiHash,
-          sessionString: session.sessionString,
-        });
-        // GramJS invoke() requires an open socket (same as the QR login steps).
-        await client.connect?.();
+        let client;
+        try {
+          client = await clientFactory({
+            apiId,
+            apiHash,
+            sessionString: session.sessionString,
+          });
+        } catch (error) {
+          throw error instanceof ApplicationError ? error : publishError('MTProto_CLIENT_UNAVAILABLE', 503);
+        }
+        try {
+          // GramJS invoke() requires an open socket (same as the QR login steps).
+          await client.connect?.();
+        } catch (error) {
+          try {
+            await client.disconnect?.();
+          } catch {
+            // Best effort; the socket is already unusable.
+          }
+          throw error instanceof ApplicationError ? error : publishError('MTProto_CONNECT_FAILED', 502);
+        }
         return client;
       })().catch((error) => {
         clientPromise = null;
         connectedOwnerUserId = null;
-        throw publishError('MTProto_CLIENT_UNAVAILABLE', 503, { cause: error });
+        throw error;
       });
     }
     return clientPromise;
@@ -161,60 +208,62 @@ export function createMtprotoPublisher({
       const client = await loadClient();
       const { Api } = await import('telegram/tl/index.js');
 
-      // 1) Prove the live session belongs to the expected Owner account.
       let me;
+      let destinationPeer;
+      let sourcePeer;
+      let sendAsEntity;
+      let command;
       try {
+        // 1) Prove the live session belongs to the expected Owner account.
         me = await client.getMe();
-      } catch (error) {
-        throw mapMtprotoError(error);
-      }
-      const meId = me && typeof me.id === 'number' ? String(me.id) : null;
-      if (!meId || !expectedOwnerUserId || meId !== String(expectedOwnerUserId)) {
-        await resetClient();
-        throw publishError('PUBLISH_BLOCKED_OWNER_SESSION', 409);
-      }
+        const meId = me && typeof me.id === 'number' ? String(me.id) : null;
+        if (!meId || !expectedOwnerUserId || meId !== String(expectedOwnerUserId)) {
+          await resetClient();
+          throw publishError('PUBLISH_BLOCKED_OWNER_SESSION', 409);
+        }
 
-      // 2) Fresh send-as proof for THIS destination, captured right now.
-      let sendAsPeers;
-      try {
-        sendAsPeers = await client.invoke(new Api.channels.GetSendAs({
-          peer: Number(destination.chatId),
+        // 2) Fresh send-as proof for THIS destination, captured right now.
+        destinationPeer = await resolveInputPeer(client, destination.chatId);
+        const sendAsPeers = await client.invoke(new Api.channels.GetSendAs({
+          peer: destinationPeer,
         }));
-      } catch (error) {
-        throw mapMtprotoError(error);
-      }
-      const configuredPeer = String(destination.mtprotoPeerId ?? '');
-      if (!configuredPeer) throw publishError('SEND_AS_CHANNEL_REQUIRED', 409);
-      const candidateList = Array.isArray(sendAsPeers?.peers) ? sendAsPeers.peers : [];
-      const chatList = Array.isArray(sendAsPeers?.chats) ? sendAsPeers.chats : [];
-      const chatByAbsId = new Map(
-        chatList.map((chat) => [peerAbsoluteId(chat), chat]).filter(([key]) => key !== null),
-      );
-      const match = candidateList.find((entry) => {
-        if (entry?.allowed === false) return false;
-        const absId = peerAbsoluteId(entry?.peer);
-        const entity = chatByAbsId.get(absId) ?? entry?.peer;
-        return matchesConfiguredPeer(entity, configuredPeer);
-      });
-      if (!match) throw publishError('SEND_AS_CHANNEL_REQUIRED', 409);
-      const absMatchId = peerAbsoluteId(match.peer);
-      const sendAsEntity = chatByAbsId.get(absMatchId) ?? match.peer;
+        const configuredPeer = String(destination.mtprotoPeerId ?? '');
+        if (!configuredPeer) throw publishError('SEND_AS_CHANNEL_REQUIRED', 409);
+        const candidateList = Array.isArray(sendAsPeers?.peers) ? sendAsPeers.peers : [];
+        const chatList = Array.isArray(sendAsPeers?.chats) ? sendAsPeers.chats : [];
+        const chatByAbsId = new Map(
+          chatList.map((chat) => [peerAbsoluteId(chat), chat]).filter(([key]) => key !== null),
+        );
+        const match = candidateList.find((entry) => {
+          if (entry?.allowed === false) return false;
+          const absId = peerAbsoluteId(entry?.peer);
+          const entity = chatByAbsId.get(absId) ?? entry?.peer;
+          return matchesConfiguredPeer(entity, configuredPeer);
+        });
+        if (!match) throw publishError('SEND_AS_CHANNEL_REQUIRED', 409);
+        const absMatchId = peerAbsoluteId(match.peer);
+        sendAsEntity = chatByAbsId.get(absMatchId) ?? match.peer;
 
-      // 3) The shared fail-closed guard re-checks state, destination, owner
-      //    session identity and send-as freshness before anything is sent.
-      const command = buildPublishCommand({
-        submission,
-        destination,
-        ownerSession,
-        expectedOwnerUserId,
-        sendAs: {
-          verified: true,
-          mode: 'channel',
-          peerId: configuredPeer,
-          verifiedAt: new Date(nowMs).toISOString(),
-        },
-        now: nowMs,
-      });
+        // 3) The shared fail-closed guard re-checks state, destination, owner
+        //    session identity and send-as freshness before anything is sent.
+        command = buildPublishCommand({
+          submission,
+          destination,
+          ownerSession,
+          expectedOwnerUserId,
+          sendAs: {
+            verified: true,
+            mode: 'channel',
+            peerId: configuredPeer,
+            verifiedAt: new Date(nowMs).toISOString(),
+          },
+          now: nowMs,
+        });
+        sourcePeer = await resolveInputPeer(client, command.sourceChatId);
+      } catch (error) {
+        throw mapPreflightError(error);
+      }
+      const meId = String(me.id);
 
       // 4) Forward as the channel with forward attribution dropped. Stable
       //    random ids make an ambiguous retry idempotent server-side.
@@ -223,10 +272,10 @@ export function createMtprotoPublisher({
       let result;
       try {
         result = await client.invoke(new Api.messages.ForwardMessages({
-          fromPeer: Number(command.sourceChatId),
+          fromPeer: sourcePeer,
           id: messageIdsToForward,
           randomId: randomIds,
-          toPeer: Number(command.destinationChatId),
+          toPeer: destinationPeer,
           dropAuthor: true,
           sendAs: sendAsEntity,
         }));
@@ -283,7 +332,20 @@ export function createPublisherFromEnv({ repository, env = process.env, clientFa
   return createMtprotoPublisher({
     apiId,
     apiHash,
-    sessionLoader: () => repository.transaction((tx) => tx.getOwnerVaultSecret()),
+    // loadClient() needs { status, ownerUserId, sessionString }. The Vault accessor
+    // returns the bare session string, so the linked owner_sessions row is read in
+    // the same transaction and the pair is only returned when it is connected.
+    sessionLoader: () => repository.transaction(async (tx) => {
+      const session = await tx.getOwnerSession();
+      if (!session || session.status !== 'connected') return null;
+      const sessionString = await tx.getOwnerVaultSecret();
+      if (typeof sessionString !== 'string' || sessionString.length < 1) return null;
+      return {
+        status: 'connected',
+        ownerUserId: session.ownerUserId,
+        sessionString,
+      };
+    }),
     clientFactory: clientFactory
       ?? (({ sessionString }) => createGramJsClient({ apiId, apiHash, sessionString })),
   });

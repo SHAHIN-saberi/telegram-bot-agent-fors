@@ -90,6 +90,10 @@ test('destination service verifies with Telegram then writes binding and audit a
   assert.equal(result.changedBy, actor.adminId);
   assert.equal(calls.audits[0].actorAdminId, actor.adminId);
   assert.equal(calls.audits[0].metadata.chatId, '-100123');
+  // The selection handed to the repository carries the send-as peer the
+  // publisher needs; the channel has no username, so it is the bare channel id.
+  assert.equal(calls.destinations[0].mtprotoPeerId, '123');
+  assert.equal(calls.destinations[0].sendAsVerifiedAt, new Date(NOW).toISOString());
 });
 
 test('destination service rejects incomplete sessions before database or Telegram access', async () => {

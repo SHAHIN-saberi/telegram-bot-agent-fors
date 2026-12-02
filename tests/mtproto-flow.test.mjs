@@ -24,11 +24,19 @@ function rpcError(errorMessage) {
 }
 
 function createFakeClient(overrides = {}) {
+  const { invoke: userInvoke, ...rest } = overrides;
   const client = {
     session: { save: () => 'saved-session-string-not-a-secret-placeholder' },
     disconnected: false,
+    connected: false,
     switchedDc: null,
-    async invoke() {
+    async connect() {
+      client.connected = true;
+    },
+    async invoke(...args) {
+      // GramJS throws "Cannot send requests while disconnected" without connect().
+      if (client.connected !== true) throw new Error('invoke before connect');
+      if (userInvoke) return userInvoke(...args);
       throw new Error('invoke not stubbed');
     },
     async _switchDC(dcId) {
@@ -43,7 +51,7 @@ function createFakeClient(overrides = {}) {
     async disconnect() {
       client.disconnected = true;
     },
-    ...overrides,
+    ...rest,
   };
   return client;
 }
@@ -107,6 +115,7 @@ test('QR login: request mints a token, poll waits, scan connects — each step a
   assert.equal(started.token, Buffer.from('first-qr-token').toString('base64url'));
   assert.ok(started.expiresAt > Date.now());
   assert.ok(started.sessionString.length > 0);
+  assert.equal(clients[0].connected, true, 'connect() must run before invoke (GramJS requirement)');
   assert.equal(clients[0].disconnected, true);
   assert.equal(qrLoginUrl(started.token), `tg://login?token=${started.token}`);
 

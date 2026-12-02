@@ -211,9 +211,30 @@ export function createAdminHandler({
         if (route === '/webhook') {
           const flag = String(env.TELEGRAM_WEBHOOK_ENABLED ?? '').toLowerCase();
           const secret = env.TELEGRAM_WEBHOOK_SECRET;
+          const url = `${config.origin}/webhooks/telegram`;
+          // Live truth from Telegram: the env flag only gates the inbound runtime;
+          // registration is what actually makes the bot receive updates.
+          let registered = false;
+          let pendingUpdateCount = null;
+          let liveState = 'ok';
+          try {
+            const token = await repository.getActiveBotToken();
+            if (token) {
+              const info = await telegramFactory(token).getWebhookInfo();
+              registered = typeof info.url === 'string' && info.url.length > 0;
+              pendingUpdateCount = Number.isInteger(info.pendingUpdateCount) ? info.pendingUpdateCount : 0;
+            } else {
+              liveState = 'bot_missing';
+            }
+          } catch {
+            liveState = 'unavailable';
+          }
           send(res, 200, { ok: true, webhook: {
             enabled: flag === '1' || flag === 'true',
-            url: `${config.origin}/webhooks/telegram`,
+            registered,
+            pendingUpdateCount,
+            liveState,
+            url,
             secretConfigured: typeof secret === 'string' && secret.length >= 6,
           } });
           return;
@@ -366,12 +387,12 @@ export function createAdminHandler({
           if (error instanceof ApplicationError) throw error;
           throw new ApplicationError('WEBHOOK_REGISTRATION_FAILED', 502);
         }
-        await repository.appendAudit({
+        await repository.transaction((tx) => tx.appendAudit({
           actorAdminId: full.session.adminId,
           action: 'webhook.enable',
           resourceType: 'telegram_webhook',
           metadata: { url },
-        });
+        }));
         send(res, 200, { ok: true, webhook: { enabled: true, url } });
         return;
       }
@@ -384,12 +405,12 @@ export function createAdminHandler({
           if (error instanceof ApplicationError) throw error;
           throw new ApplicationError('WEBHOOK_REGISTRATION_FAILED', 502);
         }
-        await repository.appendAudit({
+        await repository.transaction((tx) => tx.appendAudit({
           actorAdminId: full.session.adminId,
           action: 'webhook.disable',
           resourceType: 'telegram_webhook',
           metadata: {},
-        });
+        }));
         send(res, 200, { ok: true, webhook: { enabled: false } });
         return;
       }
@@ -401,12 +422,12 @@ export function createAdminHandler({
           config: {},
         });
         const summary = await dispatcher.drain({ limit: 20, maxMs: 8_000 });
-        await repository.appendAudit({
+        await repository.transaction((tx) => tx.appendAudit({
           actorAdminId: full.session.adminId,
           action: 'outbox.drain',
           resourceType: 'outbox',
           metadata: { processed: Number(summary.processed ?? 0) },
-        });
+        }));
         send(res, 200, { ok: true, ...summary });
         return;
       }

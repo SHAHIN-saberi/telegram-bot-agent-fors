@@ -432,6 +432,7 @@ export function createAdminHandler({
           repository,
           telegramFactory,
           mtproto: createPublisherFromEnv({ repository, env }),
+          env,
           config: {},
         });
         const summary = await dispatcher.drain({ limit: 20, maxMs: 8_000 });

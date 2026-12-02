@@ -26,8 +26,21 @@ function classifyTelegramReason(description) {
   if (description.includes('bot was blocked by the user') || description.includes('user is deactivated')) {
     return 'recipient_unreachable';
   }
-  if (description.includes('not enough rights') || description.includes('have no rights')) {
+  if (description.includes('chat not found') || description.includes('bot is not a member')
+      || description.includes('CHAT_NOT_FOUND')) {
+    return 'chat_not_found';
+  }
+  if (description.includes('message to copy not found') || description.includes('message to forward not found')
+      || description.includes('message not found') || description.includes('MESSAGE_ID_INVALID')) {
+    return 'message_not_found';
+  }
+  if (description.includes('not enough rights') || description.includes('have no rights')
+      || description.includes('CHAT_ADMIN_REQUIRED')) {
     return 'insufficient_rights';
+  }
+  if (description.includes("can't be copied") || description.includes("can't be forwarded")
+      || description.includes('FORWARDS_RESTRICTED') || description.includes('protected content')) {
+    return 'content_protected';
   }
   return null;
 }
@@ -86,8 +99,13 @@ function menuKeyboard(rows) {
       if (!button || typeof button.text !== 'string' || button.text.length < 1 || button.text.length > 64) {
         throw new ApplicationError('KEYBOARD_INVALID', 400);
       }
-      if (typeof button.url === 'string' && /^tg:\/\/user\?id=[1-9][0-9]{0,19}$/.test(button.url)
-          && button.callbackData === undefined) return { text: button.text, url: button.url };
+      // Only two kinds of link are ever rendered: a tg:// mention of the sender and a
+      // public t.me profile. Any other URL is rejected before it reaches Telegram.
+      if (typeof button.url === 'string' && button.callbackData === undefined
+          && (/^tg:\/\/user\?id=[1-9][0-9]{0,19}$/.test(button.url)
+            || /^https:\/\/t\.me\/[A-Za-z0-9_]{5,32}$/.test(button.url))) {
+        return { text: button.text, url: button.url };
+      }
       if (typeof button.callbackData !== 'string' || Buffer.byteLength(button.callbackData, 'utf8') < 1
           || Buffer.byteLength(button.callbackData, 'utf8') > 64 || button.url !== undefined) {
         throw new ApplicationError('KEYBOARD_INVALID', 400);
@@ -234,11 +252,15 @@ export class TelegramBotApi {
 
   // Callers must persist intent before dispatch and handle ambiguous timeouts;
   // these operations are not automatically retried or wired to the webhook.
-  async sendMenu({ chatId, text, buttons = [] }) {
+  async sendMenu({ chatId, text, buttons = [], replyToMessageId = null }) {
     const chat = toChatId(chatId);
-    const result = await this.#request('sendMessage', {
+    const payload = {
       chat_id: chat, text: menuText(text), reply_markup: menuKeyboard(buttons),
-    });
+    };
+    if (replyToMessageId !== null && replyToMessageId !== undefined) {
+      payload.reply_to_message_id = messageId(replyToMessageId);
+    }
+    const result = await this.#request('sendMessage', payload);
     return sentMessage(result, chat);
   }
 
@@ -262,7 +284,14 @@ export class TelegramBotApi {
   }
 
   /** Copy one message server-side; no media bytes pass through this process. */
-  async copyMessage({ chatId, fromChatId, messageId: id, caption = null, disableNotification = false }) {
+  async copyMessage({
+    chatId,
+    fromChatId,
+    messageId: id,
+    caption = null,
+    disableNotification = false,
+    buttons = null,
+  }) {
     const payload = {
       chat_id: toChatId(chatId),
       from_chat_id: toChatId(fromChatId),
@@ -270,6 +299,7 @@ export class TelegramBotApi {
     };
     if (caption !== null && caption !== undefined) payload.caption = menuText(caption);
     if (disableNotification === true) payload.disable_notification = true;
+    if (buttons !== null && buttons !== undefined) payload.reply_markup = menuKeyboard(buttons);
     const result = await this.#request('copyMessage', payload);
     try {
       return Object.freeze({ chatId: toChatId(chatId), messageId: String(messageId(result?.message_id)) });

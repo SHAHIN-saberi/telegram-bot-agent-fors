@@ -8,17 +8,21 @@ import {
   publishRequestFromText,
 } from '../domain/intake.mjs';
 import {
+  FLOW_TEXTS,
   INTAKE_QUIET_WINDOW_MS,
   USER_RATE_LIMITS,
   decodeCallback,
-  encodeCallback,
+  isActiveFlowState,
 } from '../domain/user-flow.mjs';
+import { resolveModerationDestination, resolvePublishDestination } from '../domain/destination-config.mjs';
 import { extractKnownChatFromUpdate, normalizePositiveTelegramId, normalizeTelegramChatId, normalizeTelegramId } from '../domain/telegram-updates.mjs';
+import { groupAdminFromAssertion } from './decision-actor.mjs';
 import { hashAuthRateLimitBucket } from '../security/admin-auth.mjs';
 import { verifyTelegramWebhookSecret } from '../security/webhook-secret.mjs';
 
 const MAX_UPDATE_BYTES = 1_000_000;
 const KNOWN_CHAT_TYPES = new Set(['channel_post', 'my_chat_member', 'chat_member']);
+const GROUP_CHAT_TYPES = new Set(['group', 'supergroup']);
 const PRIORITY = Object.freeze({
   callbackAnswer: 10,
   menu: 20,
@@ -59,7 +63,7 @@ function isPrivateChat(chat) {
 }
 
 function isGroupChat(chat) {
-  return chat.type === 'group' || chat.type === 'supergroup';
+  return GROUP_CHAT_TYPES.has(chat.type);
 }
 
 async function checkUserRateLimit(tx, { identifier, limit, windowSeconds, secret, now }) {
@@ -75,6 +79,15 @@ function safeCallbackAnswer(callbackId, text = null, alert = false) {
     dedupeKey: `cb:${callbackId}`,
     payload: { callbackId, ...(text ? { text } : {}), ...(alert ? { alert: true } : {}) },
     priority: PRIORITY.callbackAnswer,
+  });
+}
+
+function notify({ chatId, dedupeKey, text }) {
+  return Object.freeze({
+    jobType: 'notify',
+    dedupeKey,
+    payload: { chatId, text },
+    priority: PRIORITY.notify,
   });
 }
 
@@ -146,11 +159,25 @@ export async function processTelegramUpdate({
           lastSeenAt: receivedAt.toISOString(),
           active: chat.botMembership ? chat.botMembership.isMember : true,
         });
+        // One notice per group and status, so the owner can copy the chat id into the
+        // panel (or the environment) without looking it up elsewhere.
+        if (chat.botMembership && ['creator', 'administrator'].includes(chat.botMembership.status)
+            && GROUP_CHAT_TYPES.has(chat.chatType)) {
+          jobs.push(notify({
+            chatId: chat.chatId,
+            dedupeKey: `chat-id:${chat.chatId}:${chat.botMembership.status}`,
+            text: `🤖 بات به این گروه اضافه شد.\nشناسهٔ گروه: ${chat.chatId}\nبرای ثبت گروه بررسی، این شناسه را در بخش «مقاصد ارسال» پنل وارد کنید.`,
+          }));
+        }
       }
     } else if (updateType === 'message') {
-      jobs.push(...await routeMessage({ tx, message: update.message, updateId, receivedAt, rateLimitSecret }));
+      jobs.push(...await routeMessage({
+        tx, message: update.message, updateId, receivedAt, rateLimitSecret, env: config.env,
+      }));
     } else if (updateType === 'callback_query') {
-      jobs.push(...await routeCallback({ tx, callbackQuery: update.callback_query, receivedAt, rateLimitSecret }));
+      jobs.push(...await routeCallback({
+        tx, callbackQuery: update.callback_query, receivedAt, rateLimitSecret, config,
+      }));
     }
 
     for (const job of jobs) {
@@ -180,7 +207,7 @@ export async function processTelegramUpdate({
   return outcome;
 }
 
-async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret }) {
+async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret, env }) {
   if (!message || typeof message !== 'object' || Array.isArray(message)) return [];
   const { messageId, chat } = requireMessage(message);
   const from = message.from;
@@ -210,26 +237,25 @@ async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret
         now: receivedAt,
       });
       if (started.flowState !== 'blocked') {
-        jobs.push({
-          jobType: 'notify',
+        jobs.push(notify({
+          chatId: userId,
           dedupeKey: `start:${userId}:${updateId}`,
-          payload: { chatId: userId, text: started.flowState === 'active'
-            ? 'در حال ارسال پیام به crush\n\nبرای لغو ارسال /start'
-            : 'ارسال لغو شد. برای ارسال دوباره /start را بزنید.' },
-          priority: PRIORITY.notify,
-        });
+          text: isActiveFlowState(started.flowState) ? FLOW_TEXTS.active : FLOW_TEXTS.cancelled,
+        }));
       }
       return jobs;
     }
 
     const user = await tx.getTelegramUser(userId);
 
-    if (!user || user.flowState !== 'active') {
-      if (user?.flowState !== 'blocked') jobs.push({
-        jobType: 'notify', dedupeKey: `start-required:${userId}:${updateId}`,
-        payload: { chatId: userId, text: 'برای ارسال پیام ابتدا /start را بزنید.' },
-        priority: PRIORITY.notify,
-      });
+    if (!user || !isActiveFlowState(user.flowState)) {
+      if (user?.flowState !== 'blocked') {
+        jobs.push(notify({
+          chatId: userId,
+          dedupeKey: `start-required:${userId}:${updateId}`,
+          text: FLOW_TEXTS.startRequired,
+        }));
+      }
       return jobs;
     }
 
@@ -240,41 +266,33 @@ async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret
       return jobs;
     }
     if (!classification.supported) {
-      jobs.push({
-        jobType: 'notify',
+      jobs.push(notify({
+        chatId: userId,
         dedupeKey: `notify:${userId}:${updateId}`,
-        payload: {
-          chatId: userId,
-          text: 'این نوع پیام پشتیبانی نمی‌شود. متن، عکس، ویدیو، صدا، سند، استیکر، نظرسنجی یا آلبوم بفرستید.',
-        },
-        priority: PRIORITY.notify,
-      });
+        text: FLOW_TEXTS.unsupported,
+      }));
       return jobs;
     }
 
-    const staging = await tx.getDestinationBinding({ environment: 'staging', purpose: 'moderation' });
+    const staging = await resolveModerationDestination(tx, env);
     if (!staging || staging.active !== true) {
-      jobs.push({
-        jobType: 'notify',
+      jobs.push(notify({
+        chatId: userId,
         dedupeKey: `notify:${userId}:${updateId}`,
-        payload: { chatId: userId, text: 'پذیرش محتوا فعلاً بسته است؛ مقصد بررسی هنوز در پنل تنظیم نشده است.' },
-        priority: PRIORITY.notify,
-      });
+        text: FLOW_TEXTS.intakeClosed,
+      }));
       return jobs;
     }
 
+    // No confirmation is queued here: the sender is told "sent" only after the content
+    // really reached the review group (see the intake_copy handler).
     if (classification.mediaGroupId) {
-      const albumResult = await tx.appendAlbumMessages({
+      await tx.appendAlbumMessages({
         mediaGroupId: classification.mediaGroupId,
         chatId,
         userId,
         messageIds: [messageId],
         availableAt: new Date(receivedAt.getTime() + INTAKE_QUIET_WINDOW_MS),
-      });
-      if (albumResult === 'queued') jobs.push({
-        jobType: 'notify', dedupeKey: `received:album:${classification.mediaGroupId}`,
-        payload: { chatId: userId, text: 'پیام شما ثبت شد و در صف بررسی قرار گرفت.' },
-        priority: PRIORITY.notify,
       });
       return jobs;
     }
@@ -292,11 +310,6 @@ async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret
       availableAt: receivedAt.toISOString(),
       priority: PRIORITY.intake,
     });
-    jobs.push({
-      jobType: 'notify', dedupeKey: `received:${updateId}`,
-      payload: { chatId: userId, text: 'پیام شما ثبت شد و در صف بررسی قرار گرفت.' },
-      priority: PRIORITY.notify,
-    });
     return jobs;
   }
 
@@ -304,7 +317,7 @@ async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret
     const chatId = normalizeTelegramChatId(chat.id);
     const text = typeof message.text === 'string' ? message.text : null;
     if (!text || !text.startsWith('/')) return jobs;
-    const staging = await tx.getDestinationBinding({ environment: 'staging', purpose: 'moderation' });
+    const staging = await resolveModerationDestination(tx, env);
     if (!staging || staging.active !== true || String(staging.chatId) !== chatId) return jobs;
     const admin = await tx.getTelegramAdmin(userId);
     if (!admin) return jobs;
@@ -321,12 +334,11 @@ async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret
         return jobs;
       }
       if (!classification.supported) {
-        jobs.push({
-          jobType: 'notify',
+        jobs.push(notify({
+          chatId,
           dedupeKey: `notify:${chatId}:${updateId}`,
-          payload: { chatId, text: 'این نوع پیام برای انتشار مستقیم پشتیبانی نمی‌شود.' },
-          priority: PRIORITY.notify,
-        });
+          text: 'این نوع پیام برای انتشار مستقیم پشتیبانی نمی‌شود.',
+        }));
         return jobs;
       }
       const submission = await tx.insertSubmissionForIntake({
@@ -353,8 +365,7 @@ async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret
     if (text.startsWith('/delete')) {
       try {
         const link = parseMessageLink(deleteRequestFromText(text));
-        const destination = await tx.getDestinationBinding({ environment: 'production', purpose: 'publish' })
-          ?? await tx.getDestinationBinding({ environment: 'staging', purpose: 'publish' });
+        const destination = await resolvePublishDestination(tx, env);
         const target = matchLinkToDestination(link, destination);
         jobs.push({
           jobType: 'delete',
@@ -369,17 +380,13 @@ async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret
         });
       } catch (error) {
         if (!(error instanceof ApplicationError)) throw error;
-        jobs.push({
-          jobType: 'notify',
+        jobs.push(notify({
+          chatId,
           dedupeKey: `notify:${chatId}:${updateId}`,
-          payload: {
-            chatId,
-            text: error.code === 'MESSAGE_LINK_TARGET_MISMATCH'
-              ? 'این لینک متعلق به مقصد تنظیم‌شده نیست و حذف انجام نشد.'
-              : 'لینک پیام معتبر نیست. نمونه: https://t.me/channel/123 یا https://t.me/c/1234567890/123',
-          },
-          priority: PRIORITY.notify,
-        });
+          text: error.code === 'MESSAGE_LINK_TARGET_MISMATCH'
+            ? 'این لینک متعلق به مقصد تنظیم‌شده نیست و حذف انجام نشد.'
+            : 'لینک پیام معتبر نیست. نمونه: https://t.me/channel/123 یا https://t.me/c/1234567890/123',
+        }));
       }
       return jobs;
     }
@@ -389,7 +396,7 @@ async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret
   return jobs;
 }
 
-async function routeCallback({ tx, callbackQuery, receivedAt, rateLimitSecret }) {
+async function routeCallback({ tx, callbackQuery, receivedAt, rateLimitSecret, config }) {
   if (!callbackQuery || typeof callbackQuery !== 'object' || Array.isArray(callbackQuery)) return [];
   const callbackId = callbackQuery.id;
   if (typeof callbackId !== 'string' || callbackId.length < 1 || callbackId.length > 256) return [];
@@ -418,6 +425,12 @@ async function routeCallback({ tx, callbackQuery, receivedAt, rateLimitSecret })
     return jobs;
   }
 
+  // Buttons left over from the removed consent/menu flow only get an expiry answer.
+  if (parsed.kind === 'expired') {
+    jobs.push(safeCallbackAnswer(callbackId, FLOW_TEXTS.expiredButton));
+    return jobs;
+  }
+
   const message = callbackQuery.message;
   if (!message || typeof message !== 'object' || !message.chat || typeof message.chat !== 'object') {
     jobs.push(safeCallbackAnswer(callbackId, 'این دکمه منقضی شده است.', true));
@@ -425,19 +438,17 @@ async function routeCallback({ tx, callbackQuery, receivedAt, rateLimitSecret })
   }
   const chatId = normalizeTelegramChatId(message.chat.id);
 
-  if (parsed.kind === 'consent' || parsed.kind === 'menu') {
-    jobs.push(safeCallbackAnswer(callbackId, 'این دکمه دیگر فعال نیست؛ برای شروع /start را بزنید.'));
-    return jobs;
-  }
-
   // Decision callbacks must come from the staging moderation group and an allowlisted admin.
-  const staging = await tx.getDestinationBinding({ environment: 'staging', purpose: 'moderation' });
+  const staging = await resolveModerationDestination(tx, config.env);
   if (!staging || staging.active !== true || String(staging.chatId) !== chatId
       || !isGroupChat(message.chat)) {
     jobs.push(safeCallbackAnswer(callbackId, 'گروه بررسی معتبر نیست.', true));
     return jobs;
   }
-  const admin = await tx.getTelegramAdmin(userId);
+  // Either the panel allowlist or a fresh Telegram proof that the presser administers
+  // this very review group (fetched before the transaction by resolveGroupAdminAssertion).
+  const admin = await tx.getTelegramAdmin(userId)
+    ?? groupAdminFromAssertion(config.groupAdmin, { chatId, userId, from });
   if (!admin) {
     jobs.push(safeCallbackAnswer(callbackId, 'شما مجاز به تصمیم‌گیری نیستید.', true));
     return jobs;
@@ -467,7 +478,7 @@ async function routeCallback({ tx, callbackQuery, receivedAt, rateLimitSecret })
       decidedAt: receivedAt,
     });
     const approved = decision.state === 'approved';
-    jobs.push(safeCallbackAnswer(callbackId, approved ? 'تأیید شد؛ در صف انتشار.' : 'رد شد.'));
+    jobs.push(safeCallbackAnswer(callbackId, approved ? 'تأیید شد؛ در حال ارسال به کانال.' : 'رد شد.'));
     jobs.push({
       jobType: 'card_update',
       dedupeKey: `card:${submission.id}:${decision.version}`,
@@ -479,17 +490,11 @@ async function routeCallback({ tx, callbackQuery, receivedAt, rateLimitSecret })
       },
       priority: PRIORITY.card,
     });
-    jobs.push({
-      jobType: 'notify',
+    jobs.push(notify({
+      chatId: submission.sourceUserId,
       dedupeKey: `notify:${submission.sourceUserId}:${decision.version}`,
-      payload: {
-        chatId: submission.sourceUserId,
-        text: approved
-          ? `پرونده #${submission.publicCaseNumber} شما تأیید شد و در صف انتشار قرار گرفت.`
-          : `پرونده #${submission.publicCaseNumber} شما بررسی و رد شد.`,
-      },
-      priority: PRIORITY.notify,
-    });
+      text: approved ? FLOW_TEXTS.approved : FLOW_TEXTS.rejected,
+    }));
   } catch (error) {
     if (!(error instanceof ApplicationError)) throw error;
     if (error.code === 'SUBMISSION_STATE_CONFLICT') {

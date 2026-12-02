@@ -7,6 +7,7 @@ import { PostgresRepository } from '../src/repositories/postgres-repository.mjs'
 import { createTelegramWebhookSecret } from '../src/security/webhook-secret.mjs';
 import { processTelegramUpdate } from '../src/services/update-router.mjs';
 import { createOutboxDispatcher } from '../src/services/outbox-dispatcher.mjs';
+import { TelegramBotApiError } from '../src/integrations/telegram-bot-api.mjs';
 
 const CORE_URL = new URL('../db/migrations/202612010001_core.sql', import.meta.url);
 const ROLE_URL = new URL('../db/migrations/202612010002_runtime_role.sql', import.meta.url);
@@ -33,13 +34,13 @@ function pgCompatiblePool(db) {
   };
 }
 
-function createFakeTelegram() {
+function createFakeTelegram({ channelCopyError = null } = {}) {
   const calls = [];
   let nextMessageId = 7_000;
   const api = {
     calls,
-    async sendMenu({ chatId, text, buttons }) {
-      calls.push(['sendMenu', chatId, text, buttons]);
+    async sendMenu({ chatId, text, buttons, replyToMessageId = null }) {
+      calls.push(['sendMenu', chatId, text, buttons, replyToMessageId]);
       nextMessageId += 1;
       return { chatId, messageId: String(nextMessageId) };
     },
@@ -47,17 +48,24 @@ function createFakeTelegram() {
       calls.push(['editMenu', chatId, messageId, text, buttons]);
       return { chatId, messageId: String(messageId) };
     },
+    async editMessageReplyMarkup({ chatId, messageId, buttons }) {
+      calls.push(['editMessageReplyMarkup', chatId, messageId, buttons]);
+      return { chatId, messageId: String(messageId) };
+    },
     async answerCallback(callbackId) {
       calls.push(['answerCallback', callbackId]);
     },
-    async copyMessage({ chatId, fromChatId, messageId }) {
-      calls.push(['copyMessage', chatId, fromChatId, messageId]);
+    async copyMessage({ chatId, fromChatId, messageId, buttons = null }) {
+      calls.push(['copyMessage', chatId, fromChatId, messageId, buttons]);
+      if (channelCopyError && String(chatId) === CHANNEL_CHAT) throw channelCopyError();
       nextMessageId += 1;
       return { chatId, messageId: String(nextMessageId) };
     },
     async copyMessages({ chatId, fromChatId, messageIds }) {
-      calls.push(['copyMessages', chatId, fromChatId, messageIds]);
-      return messageIds.map(() => String((nextMessageId += 1)));
+      if (channelCopyError && String(chatId) === CHANNEL_CHAT) throw channelCopyError();
+      const copied = messageIds.map(() => String((nextMessageId += 1)));
+      calls.push(['copyMessages', chatId, fromChatId, messageIds, copied]);
+      return copied;
     },
     async deleteMessage({ chatId, messageId }) {
       calls.push(['deleteMessage', chatId, messageId]);
@@ -114,33 +122,50 @@ async function setupDatabase() {
   return db;
 }
 
-test('start, intake, moderation and queue flow persist end to end without raw content', async () => {
+async function seedBot(repository, db) {
+  const admin = await repository.transaction(async (tx) => {
+    await tx.acquireBootstrapLock();
+    return tx.createAdminAccount({ username: 'flow-admin', passwordHash: 'x'.repeat(64) });
+  });
+  await db.query(`
+    insert into app_private.known_chats (chat_id, chat_type, title, evidence_update_types, bot_status, can_post_messages, active, last_seen_update_id, last_seen_at)
+    values ($1::bigint, 'supergroup', 'Moderation', array['my_chat_member'], 'administrator', true, true, null, now()),
+           ($2::bigint, 'channel', 'Feed', array['channel_post'], null, false, true, null, now())
+  `, [STAGING_CHAT, CHANNEL_CHAT]);
+  await db.query(`
+    insert into app_private.telegram_updates (update_id, update_type, payload_sha256, received_at, processed_at)
+    values (1, 'my_chat_member', $1, now(), now())
+  `, [Buffer.alloc(32, 7)]);
+  const vaultSecretId = await repository.createVaultSecret({
+    secret: '424242424:flow_test_fake_token_value',
+    name: 'telegram_bot_token',
+    description: 'Flow integration test token',
+  });
+  await repository.transaction((tx) => tx.setBotIntegration({
+    botUserId: BOT_ID,
+    botUsername: 'flow_test_bot',
+    vaultSecretId,
+    updatedBy: admin.id,
+  }));
+  return admin;
+}
+
+test('start, intake, moderation and channel publish persist end to end without raw content', async () => {
   const db = await setupDatabase();
   const repository = new PostgresRepository({ pool: pgCompatiblePool(db) });
   const fake = createFakeTelegram();
   const secret = createTelegramWebhookSecret();
-  const routerConfig = { rateLimitSecret: RATE_LIMIT_SECRET };
+  const routerConfig = { rateLimitSecret: RATE_LIMIT_SECRET, env: {} };
   const dispatcher = createOutboxDispatcher({
     repository,
     telegramFactory: () => fake,
     mtproto: null,
+    env: {},
     now: CLOCK,
   });
 
   try {
-    const admin = await repository.transaction(async (tx) => {
-      await tx.acquireBootstrapLock();
-      return tx.createAdminAccount({ username: 'flow-admin', passwordHash: 'x'.repeat(64) });
-    });
-    await db.query(`
-      insert into app_private.known_chats (chat_id, chat_type, title, evidence_update_types, bot_status, can_post_messages, active, last_seen_update_id, last_seen_at)
-      values ($1::bigint, 'supergroup', 'Moderation', array['my_chat_member'], 'administrator', true, true, null, now()),
-             ($2::bigint, 'channel', 'Feed', array['channel_post'], null, false, true, null, now())
-    `, [STAGING_CHAT, CHANNEL_CHAT]);
-    await db.query(`
-      insert into app_private.telegram_updates (update_id, update_type, payload_sha256, received_at, processed_at)
-      values (1, 'my_chat_member', $1, now(), now())
-    `, [Buffer.alloc(32, 7)]);
+    const admin = await seedBot(repository, db);
     await repository.transaction(async (tx) => {
       await tx.upsertDestination({
         environment: 'staging', purpose: 'moderation', chatId: STAGING_CHAT,
@@ -153,28 +178,16 @@ test('start, intake, moderation and queue flow persist end to end without raw co
       await tx.upsertTelegramAdmin({ userId: ADMIN_TG_ID, label: 'سردبیر', addedBy: admin.id, now: NOW });
     });
 
-    const vaultSecretId = await repository.createVaultSecret({
-      secret: '424242424:flow_test_fake_token_value',
-      name: 'telegram_bot_token',
-      description: 'Flow integration test token',
-    });
-    await repository.transaction((tx) => tx.setBotIntegration({
-      botUserId: BOT_ID,
-      botUsername: 'flow_test_bot',
-      vaultSecretId,
-      updatedBy: admin.id,
-    }));
-
-    const route = (update, updateNow = () => NOW) => processTelegramUpdate({
+    const route = (update, updateNow = () => NOW, config = routerConfig) => processTelegramUpdate({
       receivedSecret: secret,
       expectedSecret: secret,
       update,
       repository,
-      config: routerConfig,
+      config,
       now: updateNow,
     });
 
-    // 1) /start activates intake without consent; duplicates never toggle it.
+    // 1) /start toggles sending mode; there is no rules/consent step and duplicates never toggle it.
     const startUpdate = {
       update_id: 100_001,
       message: {
@@ -189,6 +202,7 @@ test('start, intake, moderation and queue flow persist end to end without raw co
     assert.equal(started.duplicate, false);
     assert.equal(started.jobs.length, 1);
     assert.equal(started.jobs[0].jobType, 'notify');
+    assert.equal(started.jobs[0].payload.text, 'در حال ارسال پیام به crush\n\nبرای لغو ارسال /start');
     const duplicateStart = await route(startUpdate);
     assert.equal(duplicateStart.duplicate, true);
 
@@ -199,7 +213,6 @@ test('start, intake, moderation and queue flow persist end to end without raw co
     assert.match(fake.calls[0][2], /در حال ارسال پیام به crush/);
     let user = await repository.transaction((tx) => tx.getTelegramUser(USER_ID));
     assert.equal(user.flowState, 'active');
-    assert.equal(user.consentAt, null);
     // /start cancels; another /start opens a new intake session.
     const canceled = await route({ ...startUpdate, update_id: 100_002 });
     assert.match(canceled.jobs[0].payload.text, /ارسال لغو شد/);
@@ -212,7 +225,21 @@ test('start, intake, moderation and queue flow persist end to end without raw co
     user = await repository.transaction((tx) => tx.getTelegramUser(USER_ID));
     assert.equal(user.flowState, 'active');
 
-    // 3) Private content creates an intake job; the copy and card are relayed outbox jobs.
+    // 1b) Buttons of the removed consent/menu flow only get an expiry answer.
+    const legacy = await route({
+      update_id: 100_011,
+      callback_query: {
+        id: 'cb-legacy-consent',
+        from: { id: USER_ID, is_bot: false },
+        data: 'c:accept',
+        message: { message_id: 5, chat: { id: USER_ID, type: 'private' } },
+      },
+    });
+    assert.equal(legacy.jobs.length, 1);
+    assert.equal(legacy.jobs[0].jobType, 'callback_answer');
+    assert.match(legacy.jobs[0].payload.text, /دیگر فعال نیست/);
+
+    // 2) Private content creates an intake job; nothing is confirmed before the copy.
     const contentUpdate = {
       update_id: 100_003,
       message: {
@@ -224,11 +251,20 @@ test('start, intake, moderation and queue flow persist end to end without raw co
       },
     };
     const intake = await route(contentUpdate);
-    assert.equal(intake.jobs[0].jobType, 'intake_copy');
+    assert.deepEqual(intake.jobs.map((job) => job.jobType), ['intake_copy']);
     summary = await dispatcher.drain({ limit: 10, maxMs: 4_000 });
-    assert.ok(summary.completed >= 2);
-    assert.ok(fake.calls.some(([name, chatId, fromChatId]) =>
-      name === 'copyMessage' && chatId === STAGING_CHAT && String(fromChatId) === String(USER_ID)));
+    assert.ok(summary.completed >= 1);
+    const copyCall = fake.calls.find(([name, chatId, fromChatId]) =>
+      name === 'copyMessage' && chatId === STAGING_CHAT && String(fromChatId) === String(USER_ID));
+    assert.ok(copyCall, 'the content is copied into the review group');
+    // The anonymous copy carries the decision keyboard and the sender profile link.
+    const keyboard = copyCall[4];
+    assert.equal(keyboard[0][0].text, '✓ تأیید و ارسال به کانال');
+    assert.equal(keyboard[0][1].text, '✗ رد');
+    assert.equal(keyboard[1][0].url, `tg://user?id=${USER_ID}`);
+    assert.equal(keyboard[1][1].url, 'https://t.me/alice');
+    assert.ok(fake.calls.some(([name, chatId, text]) =>
+      name === 'sendMenu' && String(chatId) === String(USER_ID) && text === 'پیام شما ارسال شد ✅'));
 
     const submissions = await repository.transaction((tx) => tx.listSubmissions({ limit: 10 }));
     assert.equal(submissions.length, 1);
@@ -236,12 +272,10 @@ test('start, intake, moderation and queue flow persist end to end without raw co
     assert.equal(submission.state, 'pending_review');
     assert.ok(submission.stagingCardMessageId);
     assert.equal(submission.contentKind, 'text');
-    const cardCall = fake.calls.find(([name, chatId, text]) =>
-      name === 'sendMenu' && chatId === STAGING_CHAT && String(text).includes('پرونده'));
-    assert.ok(cardCall);
-    assert.ok(cardCall[3][0][0].callbackData.startsWith('d:approve:'));
-    assert.equal(cardCall[3][1][0].url, `tg://user?id=${USER_ID}`);
-    assert.ok(fake.calls.some(([name, chatId, text]) => name === 'sendMenu' && String(chatId) === String(USER_ID) && text.includes('در صف بررسی')));
+    // The card is the copied message itself: no second card message is sent.
+    assert.equal(String(submission.stagingCardMessageId), String(submission.stagingMessageIds[0]));
+    assert.equal(fake.calls.some(([name, chatId, text]) =>
+      name === 'sendMenu' && chatId === STAGING_CHAT && String(text).includes('پرونده')), false);
 
     // Raw user text must not exist anywhere in storage.
     const payloadLeak = await db.query(`
@@ -255,7 +289,7 @@ test('start, intake, moderation and queue flow persist end to end without raw co
     `);
     assert.equal(contentLeak.rows[0].count, 0);
 
-    // 4) An allowlisted admin approves from the staging group.
+    // 3) An allowlisted admin approves from the staging group; the bot publishes at once.
     const approveUpdate = {
       update_id: 100_004,
       callback_query: {
@@ -274,21 +308,28 @@ test('start, intake, moderation and queue flow persist end to end without raw co
       ['callback_answer', 'card_update', 'notify'],
     );
     summary = await dispatcher.drain({ limit: 12, maxMs: 4_000 });
-    assert.ok(summary.deferred >= 1);
+    assert.equal(summary.failed, 0);
+    assert.equal(summary.uncertain, 0);
     const decided = await repository.transaction((tx) => tx.getSubmission(submission.id));
-    assert.equal(decided.state, 'approved');
+    assert.equal(decided.state, 'published');
     const queue = await repository.transaction((tx) => tx.getOutboxSummary());
-    assert.equal(queue.blockedPublish, 1);
-    assert.equal(
-      queue.recent.find((job) => job.jobType === 'publish')?.lastError,
-      'PUBLISH_BLOCKED_OWNER_SESSION',
-    );
+    assert.equal(queue.blockedPublish, 0);
+    // The channel receives a copy of the review-group message, never of the private chat.
+    assert.ok(fake.calls.some(([name, chatId, fromChatId]) =>
+      name === 'copyMessage' && chatId === CHANNEL_CHAT && fromChatId === STAGING_CHAT));
+    assert.equal(fake.calls.some(([name, chatId, fromChatId]) =>
+      name === 'copyMessage' && chatId === CHANNEL_CHAT && String(fromChatId) === String(USER_ID)), false);
     assert.ok(fake.calls.some(([name, , text]) =>
-      name === 'sendMenu' && String(text).includes('تأیید شد و در صف انتشار')));
-    assert.ok(fake.calls.some(([name, , , text]) =>
-      name === 'editMenu' && String(text).includes('تأیید شد توسط')));
+      name === 'sendMenu' && String(text) === 'پیام شما تأیید شد و در کانال منتشر می‌شود.'));
+    assert.ok(fake.calls.some(([name, , text]) =>
+      name === 'sendMenu' && String(text) === 'پیام شما در کانال منتشر شد ✅'));
+    const markupEdits = fake.calls.filter(([name]) => name === 'editMessageReplyMarkup');
+    assert.equal(markupEdits.length, 2);
+    assert.equal(markupEdits[0][3][0][0].text, '✅ تأیید شد');
+    assert.equal(markupEdits[1][3][0][0].text, '✅ منتشر شد');
+    assert.equal(markupEdits[1][3][1][0].url, `tg://user?id=${USER_ID}`);
 
-    // 5) A non-allowlisted user cannot decide.
+    // 4) A user who is neither allowlisted nor proven to administer the group cannot decide.
     const rogueUpdate = {
       update_id: 100_005,
       callback_query: {
@@ -307,10 +348,9 @@ test('start, intake, moderation and queue flow persist end to end without raw co
     summary = await dispatcher.drain({ limit: 4, maxMs: 4_000 });
     assert.equal(summary.completed, 1);
     const afterRogue = await repository.transaction((tx) => tx.getSubmission(submission.id));
-    assert.equal(afterRogue.state, 'approved');
-    assert.equal(afterRogue.version, 1);
+    assert.equal(afterRogue.state, 'published');
 
-    // 6) Group /publish reply creates a submission without copying the group message.
+    // 5) Group /publish reply creates a submission with a separate card replying to it.
     const publishCommand = {
       update_id: 100_006,
       message: {
@@ -331,6 +371,11 @@ test('start, intake, moderation and queue flow persist end to end without raw co
     assert.equal(published.jobs[0].jobType, 'moderation_card');
     summary = await dispatcher.drain({ limit: 4, maxMs: 4_000 });
     assert.equal(summary.completed, 1);
+    const groupCard = fake.calls.find(([name, chatId, text]) =>
+      name === 'sendMenu' && chatId === STAGING_CHAT && String(text).includes('پرونده'));
+    assert.ok(groupCard);
+    assert.equal(String(groupCard[4]), '31', 'the card replies to the group message');
+    assert.ok(groupCard[3][0][0].callbackData.startsWith('d:approve:'));
     const groupSubmissions = await repository.transaction(
       (tx) => tx.listSubmissions({ limit: 10 }),
     );
@@ -340,7 +385,7 @@ test('start, intake, moderation and queue flow persist end to end without raw co
       true,
     );
 
-    // 7) /delete requires a link that matches the configured publish destination.
+    // 6) /delete requires a link that matches the configured publish destination.
     const deleteUpdate = {
       update_id: 100_007,
       message: {
@@ -373,30 +418,39 @@ test('start, intake, moderation and queue flow persist end to end without raw co
     summary = await dispatcher.drain({ limit: 4, maxMs: 4_000 });
     assert.ok(summary.completed >= 1);
 
-    // 8) Publish jobs are excluded from the interactive inline relay.
+    // 7) The claim query can still exclude job types; the inline relay no longer needs it.
     await db.query(
-      'update app_private.outbox_jobs set available_at = $1 where job_type = $2 and status = $3',
-      [CLOCK(), 'publish', 'pending'],
+      `insert into app_private.outbox_jobs (dedupe_key, job_type, payload, available_at, priority)
+       values ('publish:excluded-test', 'publish', jsonb_build_object('submissionId', '00000000-0000-4000-8000-000000000000'), $1, 0)`,
+      [CLOCK()],
     );
     const claimedExcluded = await repository.transaction((tx) => tx.claimOutboxJob({
       leaseOwner: 'test-lease',
       now: CLOCK(),
       excludeJobTypes: ['publish'],
     }));
-    assert.equal(claimedExcluded, null);
+    assert.notEqual(claimedExcluded?.jobType, 'publish');
+    if (claimedExcluded) {
+      await repository.transaction((tx) => tx.failOutboxJob({
+        jobId: claimedExcluded.id,
+        lastError: 'TEST_CLEANUP',
+        giveUp: true,
+        now: CLOCK(),
+      }));
+    }
     const claimedAllowed = await repository.transaction((tx) => tx.claimOutboxJob({
       leaseOwner: 'test-lease',
       now: CLOCK(),
     }));
     assert.equal(claimedAllowed.jobType, 'publish');
-    await repository.transaction((tx) => tx.deferOutboxJob({
+    await repository.transaction((tx) => tx.failOutboxJob({
       jobId: claimedAllowed.id,
-      availableAt: new Date(CLOCK().getTime() + 300_000),
-      lastError: 'PUBLISH_BLOCKED_OWNER_SESSION',
+      lastError: 'TEST_CLEANUP',
+      giveUp: true,
       now: CLOCK(),
     }));
 
-    // 9) User message rate limits stop intake floods.
+    // 8) User message rate limits stop intake floods.
     let acceptedJobs = 0;
     for (let index = 0; index < 30; index += 1) {
       const flooded = await route({
@@ -414,7 +468,7 @@ test('start, intake, moderation and queue flow persist end to end without raw co
     // Three distinct /start messages plus the earlier content consume four slots.
     assert.equal(acceptedJobs, 20);
 
-    // A different sender can cancel without enqueuing content, then submit an album.
+    // 9) A different sender can cancel without enqueuing content, then submit an album.
     const other = 555_002;
     const otherMessage = (updateId, messageId, fields) => ({
       update_id: updateId,
@@ -430,14 +484,23 @@ test('start, intake, moderation and queue flow persist end to end without raw co
       media_group_id: 'test-album', photo: [{ file_id: 'x' }],
     }));
     const secondAlbum = await route(otherMessage(300_006, 6, {
-      media_group_id: 'test-album', video: { file_id: 'y' },
+      media_group_id: 'test-album', video: [{ file_id: 'y' }],
     }));
-    assert.equal(firstAlbum.jobs.filter((job) => job.jobType === 'notify').length, 1);
-    assert.equal(secondAlbum.jobs.filter((job) => job.jobType === 'notify').length, 0);
+    // No confirmation before the album is really copied.
+    assert.deepEqual(firstAlbum.jobs.map((job) => job.jobType), []);
+    assert.deepEqual(secondAlbum.jobs.map((job) => job.jobType), []);
     await dispatcher.drain({ limit: 100, maxMs: 4_000 });
-    assert.ok(fake.calls.some(([method, chat, from, ids]) => method === 'copyMessages'
+    const albumCopy = fake.calls.find(([method, chat, from, ids]) => method === 'copyMessages'
       && chat === STAGING_CHAT && String(from) === String(other)
-      && JSON.stringify(ids) === JSON.stringify(['5', '6'])));
+      && JSON.stringify(ids) === JSON.stringify(['5', '6']));
+    assert.ok(albumCopy, 'the album is copied as one unit');
+    assert.ok(fake.calls.some(([name, chatId, text]) =>
+      name === 'sendMenu' && String(chatId) === String(other) && text === 'پیام شما ارسال شد ✅'));
+    const albumCard = fake.calls.find(([name, chatId, text]) =>
+      name === 'sendMenu' && chatId === STAGING_CHAT && String(text).includes('آلبوم'));
+    assert.ok(albumCard, 'an album gets its own card');
+    assert.equal(String(albumCard[4]), String(albumCopy[4][0]), 'the album card replies to the first album item');
+    assert.ok(albumCard[3][0][0].callbackData.startsWith('d:approve:'));
 
     // 10) Owner session lifecycle stores metadata and ciphertext references only.
     const ownerSecretId = await repository.transaction((tx) => tx.createOwnerVaultSecret({
@@ -466,6 +529,197 @@ test('start, intake, moderation and queue flow persist end to end without raw co
       assert.equal(JSON.stringify(row.metadata).includes('flood'), false);
       assert.equal(JSON.stringify(row.metadata).includes('token'), false);
     }
+  } finally {
+    await repository.close();
+  }
+});
+
+test('environment destinations and review-group admins run the whole flow without the panel', async () => {
+  const db = await setupDatabase();
+  const repository = new PostgresRepository({ pool: pgCompatiblePool(db) });
+  const fake = createFakeTelegram();
+  const secret = createTelegramWebhookSecret();
+  const env = {
+    TELEGRAM_MODERATION_CHAT_ID: STAGING_CHAT,
+    TELEGRAM_PUBLISH_CHAT_ID: CHANNEL_CHAT,
+  };
+  const dispatcher = createOutboxDispatcher({
+    repository,
+    telegramFactory: () => fake,
+    mtproto: null,
+    env,
+    now: CLOCK,
+  });
+
+  try {
+    await seedBot(repository, db);
+    // No destination binding and no telegram_admins row exist at all.
+    const bindings = await repository.transaction((tx) => tx.listDestinationBindings());
+    assert.equal(bindings.length, 0);
+
+    const route = (update, config = { rateLimitSecret: RATE_LIMIT_SECRET, env }) =>
+      processTelegramUpdate({
+        receivedSecret: secret, expectedSecret: secret, update, repository, config, now: () => NOW,
+      });
+
+    await route({
+      update_id: 400_001,
+      message: { message_id: 1, chat: { id: USER_ID, type: 'private' },
+        from: { id: USER_ID, is_bot: false }, text: '/start' },
+    });
+    const intake = await route({
+      update_id: 400_002,
+      message: { message_id: 2, chat: { id: USER_ID, type: 'private' },
+        from: { id: USER_ID, is_bot: false }, text: 'hello' },
+    });
+    assert.deepEqual(intake.jobs.map((job) => job.jobType), ['intake_copy']);
+    await dispatcher.drain({ limit: 10, maxMs: 4_000 });
+    const [submission] = await repository.transaction((tx) => tx.listSubmissions({ limit: 1 }));
+    assert.ok(fake.calls.some(([name, chatId]) => name === 'copyMessage' && chatId === STAGING_CHAT));
+
+    // The presser is not in telegram_admins but Telegram proved they administer the group.
+    const groupAdminId = 8_080_808;
+    const approved = await route({
+      update_id: 400_003,
+      callback_query: {
+        id: 'cb-group-admin',
+        from: { id: groupAdminId, is_bot: false, first_name: 'Sara' },
+        data: `d:approve:${submission.id}`,
+        message: {
+          message_id: Number(submission.stagingCardMessageId),
+          chat: { id: STAGING_CHAT, type: 'supergroup' },
+        },
+      },
+    }, {
+      rateLimitSecret: RATE_LIMIT_SECRET,
+      env,
+      groupAdmin: { chatId: STAGING_CHAT, userId: String(groupAdminId), status: 'administrator' },
+    });
+    assert.deepEqual(
+      approved.jobs.map((job) => job.jobType).sort(),
+      ['callback_answer', 'card_update', 'notify'],
+    );
+    await dispatcher.drain({ limit: 12, maxMs: 4_000 });
+    const decided = await repository.transaction((tx) => tx.getSubmission(submission.id));
+    assert.equal(decided.state, 'published');
+    assert.ok(fake.calls.some(([name, chatId]) => name === 'copyMessage' && chatId === CHANNEL_CHAT));
+    // A stale or foreign assertion must not authorize anything.
+    const foreign = await route({
+      update_id: 400_004,
+      callback_query: {
+        id: 'cb-foreign-assertion',
+        from: { id: groupAdminId, is_bot: false, first_name: 'Sara' },
+        data: `d:reject:${submission.id}`,
+        message: {
+          message_id: Number(submission.stagingCardMessageId),
+          chat: { id: STAGING_CHAT, type: 'supergroup' },
+        },
+      },
+    }, {
+      rateLimitSecret: RATE_LIMIT_SECRET,
+      env,
+      groupAdmin: { chatId: STAGING_CHAT, userId: '999', status: 'administrator' },
+    });
+    assert.deepEqual(foreign.jobs.map((job) => job.jobType), ['callback_answer']);
+    assert.match(foreign.jobs[0].payload.text, /مجاز/);
+  } finally {
+    await repository.close();
+  }
+});
+
+test('a rejected copy tells the sender, and a channel without posting rights stays retryable', async () => {
+  const db = await setupDatabase();
+  const repository = new PostgresRepository({ pool: pgCompatiblePool(db) });
+  const secret = createTelegramWebhookSecret();
+  const env = {
+    TELEGRAM_MODERATION_CHAT_ID: STAGING_CHAT,
+    TELEGRAM_PUBLISH_CHAT_ID: CHANNEL_CHAT,
+  };
+  const blocked = () => new TelegramBotApiError('TELEGRAM_REQUEST_REJECTED', {
+    status: 403, description: 'Bad Request: not enough rights to send messages',
+  });
+  const fake = createFakeTelegram({ channelCopyError: blocked });
+  const dispatcher = createOutboxDispatcher({
+    repository,
+    telegramFactory: () => fake,
+    mtproto: null,
+    env,
+    now: CLOCK,
+  });
+
+  try {
+    await seedBot(repository, db);
+    const route = (update, config = { rateLimitSecret: RATE_LIMIT_SECRET, env }) =>
+      processTelegramUpdate({
+        receivedSecret: secret, expectedSecret: secret, update, repository, config, now: () => NOW,
+      });
+
+    await route({
+      update_id: 500_001,
+      message: { message_id: 1, chat: { id: USER_ID, type: 'private' },
+        from: { id: USER_ID, is_bot: false }, text: '/start' },
+    });
+    await route({
+      update_id: 500_002,
+      message: { message_id: 2, chat: { id: USER_ID, type: 'private' },
+        from: { id: USER_ID, is_bot: false }, text: 'first' },
+    });
+    await dispatcher.drain({ limit: 10, maxMs: 4_000 });
+    const [submission] = await repository.transaction((tx) => tx.listSubmissions({ limit: 1 }));
+
+    await route({
+      update_id: 500_003,
+      callback_query: {
+        id: 'cb-approve-blocked',
+        from: { id: 7_070_707, is_bot: false, first_name: 'Owner' },
+        data: `d:approve:${submission.id}`,
+        message: {
+          message_id: Number(submission.stagingCardMessageId),
+          chat: { id: STAGING_CHAT, type: 'supergroup' },
+        },
+      },
+    }, {
+      rateLimitSecret: RATE_LIMIT_SECRET,
+      env,
+      groupAdmin: { chatId: STAGING_CHAT, userId: '7070707', status: 'creator' },
+    });
+    let summary = await dispatcher.drain({ limit: 12, maxMs: 4_000 });
+    assert.equal(summary.deferred, 1);
+    assert.equal(summary.failed, 0);
+    const queue = await repository.transaction((tx) => tx.getOutboxSummary());
+    assert.equal(queue.blockedPublish, 1);
+    assert.equal(
+      queue.recent.find((job) => job.jobType === 'publish')?.lastError,
+      'PUBLISH_BLOCKED_BOT_RIGHTS',
+    );
+    assert.ok(fake.calls.some(([name, chatId, text]) =>
+      name === 'sendMenu' && chatId === STAGING_CHAT && String(text).includes('اجازهٔ ارسال ندارد')));
+    const state = await repository.transaction((tx) => tx.getSubmission(submission.id));
+    assert.equal(state.state, 'publishing');
+
+    // A copy that Telegram rejects for the review group is reported to the sender.
+    fake.copyMessage = async () => {
+      throw new TelegramBotApiError('TELEGRAM_REQUEST_REJECTED', {
+        status: 400, description: 'Bad Request: chat not found',
+      });
+    };
+    const other = 555_003;
+    await route({
+      update_id: 500_004,
+      message: { message_id: 1, chat: { id: other, type: 'private' },
+        from: { id: other, is_bot: false }, text: '/start' },
+    });
+    await route({
+      update_id: 500_005,
+      message: { message_id: 2, chat: { id: other, type: 'private' },
+        from: { id: other, is_bot: false }, text: 'second' },
+    });
+    summary = await dispatcher.drain({ limit: 10, maxMs: 4_000 });
+    assert.equal(summary.failed, 1);
+    assert.ok(fake.calls.some(([name, chatId, text]) =>
+      name === 'sendMenu' && String(chatId) === String(other) && String(text).includes('ارسال انجام نشد')));
+    assert.equal(fake.calls.some(([name, chatId, text]) =>
+      name === 'sendMenu' && String(chatId) === String(other) && text === 'پیام شما ارسال شد ✅'), false);
   } finally {
     await repository.close();
   }

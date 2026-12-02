@@ -103,6 +103,7 @@ async function main() {
     repository,
     telegramFactory,
     mtproto,
+    env: process.env,
     config: {},
   });
 

@@ -168,5 +168,5 @@ test('the consent and menu callbacks are gone; only decision callbacks decode', 
     assert.throws(() => decodeCallback(invalid), { code: 'CALLBACK_DATA_INVALID' });
   }
   assert.equal(FLOW_TEXTS.active, 'در حال ارسال پیام به crush\n\nبرای لغو ارسال /start');
-  assert.equal(FLOW_TEXTS.sent, 'پیام شما ارسال شد ✅');
+  assert.equal(FLOW_TEXTS.sent, 'پیام ارسال شد');
 });

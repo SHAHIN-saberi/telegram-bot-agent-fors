@@ -264,7 +264,7 @@ test('start, intake, moderation and channel publish persist end to end without r
     assert.equal(keyboard[1][0].url, `tg://user?id=${USER_ID}`);
     assert.equal(keyboard[1][1].url, 'https://t.me/alice');
     assert.ok(fake.calls.some(([name, chatId, text]) =>
-      name === 'sendMenu' && String(chatId) === String(USER_ID) && text === 'پیام شما ارسال شد ✅'));
+      name === 'sendMenu' && String(chatId) === String(USER_ID) && text === 'پیام ارسال شد'));
 
     const submissions = await repository.transaction((tx) => tx.listSubmissions({ limit: 10 }));
     assert.equal(submissions.length, 1);
@@ -495,7 +495,7 @@ test('start, intake, moderation and channel publish persist end to end without r
       && JSON.stringify(ids) === JSON.stringify(['5', '6']));
     assert.ok(albumCopy, 'the album is copied as one unit');
     assert.ok(fake.calls.some(([name, chatId, text]) =>
-      name === 'sendMenu' && String(chatId) === String(other) && text === 'پیام شما ارسال شد ✅'));
+      name === 'sendMenu' && String(chatId) === String(other) && text === 'پیام ارسال شد'));
     const albumCard = fake.calls.find(([name, chatId, text]) =>
       name === 'sendMenu' && chatId === STAGING_CHAT && String(text).includes('آلبوم'));
     assert.ok(albumCard, 'an album gets its own card');
@@ -719,7 +719,7 @@ test('a rejected copy tells the sender, and a channel without posting rights sta
     assert.ok(fake.calls.some(([name, chatId, text]) =>
       name === 'sendMenu' && String(chatId) === String(other) && String(text).includes('ارسال انجام نشد')));
     assert.equal(fake.calls.some(([name, chatId, text]) =>
-      name === 'sendMenu' && String(chatId) === String(other) && text === 'پیام شما ارسال شد ✅'), false);
+      name === 'sendMenu' && String(chatId) === String(other) && text === 'پیام ارسال شد'), false);
   } finally {
     await repository.close();
   }

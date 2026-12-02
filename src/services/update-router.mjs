@@ -12,7 +12,6 @@ import {
   USER_RATE_LIMITS,
   decodeCallback,
   encodeCallback,
-  menuTextFor,
 } from '../domain/user-flow.mjs';
 import { extractKnownChatFromUpdate, normalizePositiveTelegramId, normalizeTelegramChatId, normalizeTelegramId } from '../domain/telegram-updates.mjs';
 import { hashAuthRateLimitBucket } from '../security/admin-auth.mjs';
@@ -210,45 +209,26 @@ async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret
         displayName: displayNameOf(from),
         now: receivedAt,
       });
-      const active = started.flowState === 'active';
-      await tx.updateTelegramMenu({
-        userId,
-        chatId,
-        page: 'main',
-        now: receivedAt,
-      });
-      jobs.push({
-        jobType: 'menu_send',
-        dedupeKey: `menu:${userId}:${updateId}`,
-        payload: { userId, page: active ? 'main' : 'consent', reason: 'start' },
-        priority: PRIORITY.menu,
-      });
-      return jobs;
-    }
-
-    const user = await tx.getTelegramUser(userId);
-
-    if (text && /^\/help(?:@[A-Za-z0-9_]{5,32})?(?:\s|$)/.test(text.trim())) {
-      if (user?.flowState === 'active') {
-        await tx.updateTelegramMenu({ userId, chatId, page: 'help', now: receivedAt });
+      if (started.flowState !== 'blocked') {
         jobs.push({
-          jobType: 'menu_edit',
-          dedupeKey: `menu:${userId}:${updateId}`,
-          payload: { userId, page: 'help' },
-          priority: PRIORITY.menu,
+          jobType: 'notify',
+          dedupeKey: `start:${userId}:${updateId}`,
+          payload: { chatId: userId, text: started.flowState === 'active'
+            ? 'در حال ارسال پیام به crush\n\nبرای لغو ارسال /start'
+            : 'ارسال لغو شد. برای ارسال دوباره /start را بزنید.' },
+          priority: PRIORITY.notify,
         });
       }
       return jobs;
     }
 
-    if (text && text.startsWith('/')) return jobs;
+    const user = await tx.getTelegramUser(userId);
 
     if (!user || user.flowState !== 'active') {
-      jobs.push({
-        jobType: 'menu_send',
-        dedupeKey: `menu:${userId}:${updateId}`,
-        payload: { userId, page: 'consent', reason: 'needs_consent' },
-        priority: PRIORITY.menu,
+      if (user?.flowState !== 'blocked') jobs.push({
+        jobType: 'notify', dedupeKey: `start-required:${userId}:${updateId}`,
+        payload: { chatId: userId, text: 'برای ارسال پیام ابتدا /start را بزنید.' },
+        priority: PRIORITY.notify,
       });
       return jobs;
     }
@@ -284,12 +264,17 @@ async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret
     }
 
     if (classification.mediaGroupId) {
-      await tx.appendAlbumMessages({
+      const albumResult = await tx.appendAlbumMessages({
         mediaGroupId: classification.mediaGroupId,
         chatId,
         userId,
         messageIds: [messageId],
         availableAt: new Date(receivedAt.getTime() + INTAKE_QUIET_WINDOW_MS),
+      });
+      if (albumResult === 'queued') jobs.push({
+        jobType: 'notify', dedupeKey: `received:album:${classification.mediaGroupId}`,
+        payload: { chatId: userId, text: 'پیام شما ثبت شد و در صف بررسی قرار گرفت.' },
+        priority: PRIORITY.notify,
       });
       return jobs;
     }
@@ -304,8 +289,13 @@ async function routeMessage({ tx, message, updateId, receivedAt, rateLimitSecret
         messageIds: [String(messageId)],
         kind: classification.kind,
       },
-      availableAt: new Date(receivedAt.getTime() + 500).toISOString(),
+      availableAt: receivedAt.toISOString(),
       priority: PRIORITY.intake,
+    });
+    jobs.push({
+      jobType: 'notify', dedupeKey: `received:${updateId}`,
+      payload: { chatId: userId, text: 'پیام شما ثبت شد و در صف بررسی قرار گرفت.' },
+      priority: PRIORITY.notify,
     });
     return jobs;
   }
@@ -435,64 +425,8 @@ async function routeCallback({ tx, callbackQuery, receivedAt, rateLimitSecret })
   }
   const chatId = normalizeTelegramChatId(message.chat.id);
 
-  if (parsed.kind === 'consent') {
-    if (!isPrivateChat(message.chat) || chatId !== userId) {
-      jobs.push(safeCallbackAnswer(callbackId, 'درخواست نامعتبر است.', true));
-      return jobs;
-    }
-    if (parsed.action === 'accept') {
-      await tx.grantTelegramUserConsent({
-        userId,
-        username: from.username ?? null,
-        displayName: displayNameOf(from),
-        now: receivedAt,
-      });
-      await tx.updateTelegramMenu({ userId, chatId, page: 'main', now: receivedAt });
-      jobs.push(safeCallbackAnswer(callbackId, 'پذیرفته شد. خوش آمدید!'));
-      jobs.push({
-        jobType: 'menu_edit',
-        dedupeKey: `menu:${userId}:${receivedAt.getTime()}`,
-        payload: { userId, page: 'main' },
-        priority: PRIORITY.menu,
-      });
-    } else {
-      jobs.push(safeCallbackAnswer(callbackId, 'انصراف ثبت شد.'));
-      jobs.push({
-        jobType: 'menu_edit',
-        dedupeKey: `menu:${userId}:${receivedAt.getTime()}`,
-        payload: { userId, page: 'declined' },
-        priority: PRIORITY.menu,
-      });
-    }
-    return jobs;
-  }
-
-  if (parsed.kind === 'menu') {
-    if (!isPrivateChat(message.chat) || chatId !== userId) {
-      jobs.push(safeCallbackAnswer(callbackId, 'درخواست نامعتبر است.', true));
-      return jobs;
-    }
-    const user = await tx.getTelegramUser(userId);
-    if (!user || user.flowState !== 'active') {
-      jobs.push(safeCallbackAnswer(callbackId, 'ابتدا شرایط را بپذیرید.'));
-      jobs.push({
-        jobType: 'menu_edit',
-        dedupeKey: `menu:${userId}:${receivedAt.getTime()}`,
-        payload: { userId, page: 'consent' },
-        priority: PRIORITY.menu,
-      });
-      return jobs;
-    }
-    if (['main', 'help', 'status'].includes(parsed.page)) {
-      await tx.updateTelegramMenu({ userId, chatId, page: parsed.page, now: receivedAt });
-    }
-    jobs.push(safeCallbackAnswer(callbackId));
-    jobs.push({
-      jobType: 'menu_edit',
-      dedupeKey: `menu:${userId}:${receivedAt.getTime()}`,
-      payload: { userId, page: parsed.page },
-      priority: PRIORITY.menu,
-    });
+  if (parsed.kind === 'consent' || parsed.kind === 'menu') {
+    jobs.push(safeCallbackAnswer(callbackId, 'این دکمه دیگر فعال نیست؛ برای شروع /start را بزنید.'));
     return jobs;
   }
 

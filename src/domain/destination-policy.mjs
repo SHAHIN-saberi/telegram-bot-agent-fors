@@ -45,6 +45,22 @@ function memberStatus(member) {
 }
 
 /**
+ * The MTProto peer the destination is allowed to publish as. `channels.getSendAs`
+ * answers with PeerChannel.channelId (the bare channel id), while the Bot API
+ * exposes the same chat as "-100" + channelId, so the marked form is stripped.
+ * A public username is preferred because it survives id changes and is what the
+ * send-as candidate list is matched against.
+ */
+function mtprotoPeerIdFor(verifiedChat, chatId) {
+  const username = verifiedChat?.username;
+  if (typeof username === 'string' && /^[A-Za-z0-9_]{5,32}$/.test(username)) {
+    return `@${username}`;
+  }
+  const marked = /^-100([1-9]\d{0,14})$/.exec(chatId);
+  return marked ? marked[1] : null;
+}
+
+/**
  * Validates a server-side destination selection. `actor` must come from verified
  * session middleware; all chat records and Telegram checks must be server-derived.
  */
@@ -99,6 +115,8 @@ export function validateDestinationSelection({
   const status = memberStatus(botMember);
   if (!ADMIN_STATUSES.has(status)) deny('BOT_ADMIN_REQUIRED', 403);
 
+  let mtprotoPeerId = null;
+  let sendAsVerifiedAt = null;
   if (purpose === 'publish') {
     if (knownChat.chatType !== 'channel' || verifiedChat.type !== 'channel') {
       deny('CHANNEL_REQUIRED', 400);
@@ -106,6 +124,11 @@ export function validateDestinationSelection({
     if (status !== 'creator' && botMember.canPostMessages !== true && botMember.can_post_messages !== true) {
       deny('BOT_CANNOT_POST', 403);
     }
+    // Record which peer this destination may publish as. This is a configuration
+    // value, not a proof: the publisher re-runs channels.getSendAs on every
+    // publish and refuses when the live candidate list does not contain it.
+    mtprotoPeerId = mtprotoPeerIdFor(verifiedChat, normalizedId);
+    if (mtprotoPeerId !== null) sendAsVerifiedAt = new Date(nowMs).toISOString();
   } else if (!['group', 'supergroup'].includes(knownChat.chatType)) {
     deny('MODERATION_GROUP_REQUIRED', 400);
   }
@@ -117,5 +140,7 @@ export function validateDestinationSelection({
     chatType: knownChat.chatType,
     verifiedAt: new Date(nowMs).toISOString(),
     changedBy: actor.id,
+    mtprotoPeerId,
+    sendAsVerifiedAt,
   });
 }

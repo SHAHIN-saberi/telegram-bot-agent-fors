@@ -83,9 +83,13 @@ function menuKeyboard(rows) {
   return { inline_keyboard: rows.map((row) => {
     if (!Array.isArray(row) || row.length < 1 || row.length > 8) throw new ApplicationError('KEYBOARD_INVALID', 400);
     return row.map((button) => {
-      if (!button || typeof button.text !== 'string' || button.text.length < 1 || button.text.length > 64
-          || typeof button.callbackData !== 'string' || Buffer.byteLength(button.callbackData, 'utf8') < 1
-          || Buffer.byteLength(button.callbackData, 'utf8') > 64) {
+      if (!button || typeof button.text !== 'string' || button.text.length < 1 || button.text.length > 64) {
+        throw new ApplicationError('KEYBOARD_INVALID', 400);
+      }
+      if (typeof button.url === 'string' && /^tg:\/\/user\?id=[1-9][0-9]{0,19}$/.test(button.url)
+          && button.callbackData === undefined) return { text: button.text, url: button.url };
+      if (typeof button.callbackData !== 'string' || Buffer.byteLength(button.callbackData, 'utf8') < 1
+          || Buffer.byteLength(button.callbackData, 'utf8') > 64 || button.url !== undefined) {
         throw new ApplicationError('KEYBOARD_INVALID', 400);
       }
       return { text: button.text, callback_data: button.callbackData };
@@ -267,8 +271,11 @@ export class TelegramBotApi {
     if (caption !== null && caption !== undefined) payload.caption = menuText(caption);
     if (disableNotification === true) payload.disable_notification = true;
     const result = await this.#request('copyMessage', payload);
-    const copied = messageId(result);
-    return Object.freeze({ chatId: toChatId(chatId), messageId: String(copied) });
+    try {
+      return Object.freeze({ chatId: toChatId(chatId), messageId: String(messageId(result?.message_id)) });
+    } catch {
+      throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+    }
   }
 
   /**
@@ -288,7 +295,11 @@ export class TelegramBotApi {
     if (!Array.isArray(result) || !Number.isSafeInteger(result.length)) {
       throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
     }
-    return Object.freeze(result.map((id) => String(messageId(id))));
+    try {
+      return Object.freeze(result.map((item) => String(messageId(item?.message_id))));
+    } catch {
+      throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
+    }
   }
 
   async deleteMessage({ chatId, messageId: id }) {

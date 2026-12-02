@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { ApplicationError } from '../src/domain/errors.mjs';
 import { extractKnownChatFromUpdate, normalizeTelegramChatId, normalizeTelegramId, withRequiredDiscoveryUpdates } from '../src/domain/telegram-updates.mjs';
 import { validateDestinationSelection } from '../src/domain/destination-policy.mjs';
+import { isTelegramWebhookEnabled } from '../src/domain/feature-flags.mjs';
 import { decideSubmission } from '../src/domain/moderation.mjs';
 import { buildPublishCommand } from '../src/domain/publish-policy.mjs';
 
@@ -79,6 +80,17 @@ test('allowed update configuration always includes the required discovery update
   );
 });
 
+test('the webhook feature flag has one meaning for the runtime and the panel', () => {
+  for (const value of ['true', '1', 'TRUE', ' yes ', 'on']) {
+    assert.equal(isTelegramWebhookEnabled({ TELEGRAM_WEBHOOK_ENABLED: value }), true, value);
+  }
+  for (const value of [undefined, '', '0', 'false', 'no', 'off', 'enabled', ' "true" ']) {
+    assert.equal(isTelegramWebhookEnabled({ TELEGRAM_WEBHOOK_ENABLED: value }), false, String(value));
+  }
+  assert.equal(isTelegramWebhookEnabled({}), false);
+  assert.equal(isTelegramWebhookEnabled({ TELEGRAM_WEBHOOK_ENABLED: true }), false);
+});
+
 test('destination selection requires a known chat, recent step-up and verified bot rights', () => {
   const result = validateDestinationSelection({
     actor,
@@ -99,7 +111,54 @@ test('destination selection requires a known chat, recent step-up and verified b
     chatType: 'channel',
     verifiedAt: new Date(NOW).toISOString(),
     changedBy: 'admin-1',
+    // A private channel has no username: the MTProto peer is the bare channel id
+    // that channels.getSendAs reports (the Bot API "-100" prefix is stripped).
+    mtprotoPeerId: '123',
+    sendAsVerifiedAt: new Date(NOW).toISOString(),
   });
+});
+
+test('publish destinations record the MTProto send-as peer the publisher will require', () => {
+  const base = {
+    actor,
+    environment: 'staging',
+    purpose: 'publish',
+    chatId: '-1001234567890',
+    knownChat: { chatId: '-1001234567890', chatType: 'channel', active: true, evidence: 'channel_post' },
+    botMember: { userId: '12345', status: 'administrator', can_post_messages: true },
+    expectedBotUserId: '12345',
+    verifiedAt: new Date(NOW - 1_000).toISOString(),
+    now: NOW,
+  };
+
+  // Public channel: the username is stable and is what the send-as candidate
+  // list is matched against.
+  const withUsername = validateDestinationSelection({
+    ...base,
+    verifiedChat: { id: -1001234567890, type: 'channel', username: 'Example_Channel' },
+  });
+  assert.equal(withUsername.mtprotoPeerId, '@Example_Channel');
+  assert.equal(withUsername.sendAsVerifiedAt, new Date(NOW).toISOString());
+
+  // A username that cannot be a Telegram handle falls back to the numeric id.
+  const oddUsername = validateDestinationSelection({
+    ...base,
+    verifiedChat: { id: -1001234567890, type: 'channel', username: 'no' },
+  });
+  assert.equal(oddUsername.mtprotoPeerId, '1234567890');
+
+  // Moderation destinations never publish, so they carry no send-as peer and the
+  // table constraint (peer and timestamp set together) stays satisfied. Note the
+  // evidence: a group only becomes a known chat through my_chat_member /
+  // chat_member, so the webhook must subscribe to those update types.
+  const moderation = validateDestinationSelection({
+    ...base,
+    purpose: 'moderation',
+    knownChat: { chatId: '-1001234567890', chatType: 'supergroup', active: true, evidence: 'my_chat_member' },
+    verifiedChat: { id: -1001234567890, type: 'supergroup' },
+  });
+  assert.equal(moderation.mtprotoPeerId, null);
+  assert.equal(moderation.sendAsVerifiedAt, null);
 });
 
 test('destination selection rejects unknown chats, stale step-up and missing channel rights', () => {
@@ -196,4 +255,15 @@ test('publish command never falls back to the Owner profile or accepts an uncert
   assertAppError(() => buildPublishCommand({ ...input, sendAs: { verified: true, mode: 'owner', peerId: 'owner-peer' } }), 'SEND_AS_CHANNEL_REQUIRED');
   assertAppError(() => buildPublishCommand({ ...input, ownerSession: { status: 'connected', ownerUserId: '555002' } }), 'OWNER_ID_MISMATCH');
   assertAppError(() => buildPublishCommand({ ...input, submission: { ...input.submission, sourceMessageIds: [] } }), 'INVALID_SOURCE_MESSAGES');
+});
+
+test('intake recognizes common anonymous content and rejects service or paid events', async () => {
+  const { classifyMessageContent } = await import('../src/domain/intake.mjs');
+  for (const kind of ['photo', 'video', 'animation', 'voice', 'video_note', 'audio', 'sticker', 'document', 'poll', 'contact', 'location', 'venue', 'dice']) {
+    assert.equal(classifyMessageContent({ [kind]: {} }).supported, true, kind);
+  }
+  assert.equal(classifyMessageContent({ text: 'hello' }).kind, 'text');
+  assert.equal(classifyMessageContent({ photo: [{}], media_group_id: 'group1' }).mediaGroupId, 'group1');
+  assert.equal(classifyMessageContent({ service_message: true }).supported, false);
+  assert.equal(classifyMessageContent({ paid_media: {} }).supported, false);
 });

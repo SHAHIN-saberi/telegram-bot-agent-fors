@@ -1,4 +1,6 @@
 import { ApplicationError } from '../domain/errors.mjs';
+import { isTelegramWebhookEnabled } from '../domain/feature-flags.mjs';
+import { withRequiredDiscoveryUpdates } from '../domain/telegram-updates.mjs';
 import { configureDestination } from '../services/destination-service.mjs';
 import { decideSubmissionForPanel } from '../services/submission-decision-service.mjs';
 import { createOwnerSessionService } from '../services/owner-session-service.mjs';
@@ -209,13 +211,15 @@ export function createAdminHandler({
           return;
         }
         if (route === '/webhook') {
-          const flag = String(env.TELEGRAM_WEBHOOK_ENABLED ?? '').toLowerCase();
           const secret = env.TELEGRAM_WEBHOOK_SECRET;
           const url = `${config.origin}/webhooks/telegram`;
           // Live truth from Telegram: the env flag only gates the inbound runtime;
-          // registration is what actually makes the bot receive updates.
+          // registration is what actually makes the bot receive updates. The flag
+          // is read through the same helper the inbound runtime uses, so the panel
+          // can never report "enabled" while the webhook answers 503.
           let registered = false;
           let pendingUpdateCount = null;
+          let lastError = null;
           let liveState = 'ok';
           try {
             const token = await repository.getActiveBotToken();
@@ -223,6 +227,7 @@ export function createAdminHandler({
               const info = await telegramFactory(token).getWebhookInfo();
               registered = typeof info.url === 'string' && info.url.length > 0;
               pendingUpdateCount = Number.isInteger(info.pendingUpdateCount) ? info.pendingUpdateCount : 0;
+              lastError = info.lastErrorMessage ?? null;
             } else {
               liveState = 'bot_missing';
             }
@@ -230,9 +235,10 @@ export function createAdminHandler({
             liveState = 'unavailable';
           }
           send(res, 200, { ok: true, webhook: {
-            enabled: flag === '1' || flag === 'true',
+            enabled: isTelegramWebhookEnabled(env),
             registered,
             pendingUpdateCount,
+            lastError,
             liveState,
             url,
             secretConfigured: typeof secret === 'string' && secret.length >= 6,
@@ -253,9 +259,10 @@ export function createAdminHandler({
             && Number(full.session.telegramUserId) === telegramUserId) {
           throw authError('ADMIN_SELF_REMOVAL_FORBIDDEN', 403);
         }
-        const admins = await repository.transaction((tx) => tx.removeTelegramAdmin({
-          actor: full.session, telegramUserId,
-        }));
+        // The repository contract is deleteTelegramAdmin({ userId }); the previous
+        // call used a method name that does not exist and 500'd every removal.
+        await repository.transaction((tx) => tx.deleteTelegramAdmin({ userId: telegramUserId }));
+        const admins = await repository.transaction((tx) => tx.listTelegramAdmins());
         send(res, 200, { ok: true, admins });
         return;
       }
@@ -276,12 +283,16 @@ export function createAdminHandler({
       }
       if (route === '/telegram-admins') {
         const body = await readJsonBody(req);
-        const admins = await repository.transaction((tx) => tx.upsertTelegramAdmin({
-          actor: full.session,
-          telegramUserId: body.telegramUserId,
-          displayName: body.displayName,
-          createdBy: full.session.telegramUserId,
+        // Repository contract: upsertTelegramAdmin({ userId, label, addedBy }) where
+        // addedBy is the panel admin UUID (the table column references admin_accounts).
+        await repository.transaction((tx) => tx.upsertTelegramAdmin({
+          userId: body.telegramUserId,
+          label: typeof body.displayName === 'string' && body.displayName.trim().length > 0
+            ? body.displayName.trim().slice(0, 64)
+            : `admin-${String(body.telegramUserId ?? '').slice(0, 16)}`,
+          addedBy: full.session.adminId,
         }));
+        const admins = await repository.transaction((tx) => tx.listTelegramAdmins());
         send(res, 200, { ok: true, admins });
         return;
       }
@@ -380,7 +391,9 @@ export function createAdminHandler({
           await telegramFactory(token).setWebhook({
             url,
             secretToken: secret,
-            allowedUpdates: ['message', 'channel_post', 'callback_query'],
+            // my_chat_member / chat_member are what make a group or channel a
+            // "known chat"; without them no destination can ever be configured.
+            allowedUpdates: withRequiredDiscoveryUpdates(['message', 'callback_query']),
             dropPendingUpdates: true,
           });
         } catch (error) {
@@ -422,13 +435,21 @@ export function createAdminHandler({
           config: {},
         });
         const summary = await dispatcher.drain({ limit: 20, maxMs: 8_000 });
+        // The dispatcher reports claimed/completed/deferred/failed/uncertain; the
+        // old `summary.processed` was always undefined and audited as 0.
         await repository.transaction((tx) => tx.appendAudit({
           actorAdminId: full.session.adminId,
           action: 'outbox.drain',
           resourceType: 'outbox',
-          metadata: { processed: Number(summary.processed ?? 0) },
+          metadata: {
+            claimed: summary.claimed,
+            completed: summary.completed,
+            deferred: summary.deferred,
+            failed: summary.failed,
+            uncertain: summary.uncertain,
+          },
         }));
-        send(res, 200, { ok: true, ...summary });
+        send(res, 200, { ok: true, processed: summary.claimed, ...summary });
         return;
       }
 

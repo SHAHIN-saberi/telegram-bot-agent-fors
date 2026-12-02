@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   pollQrLogin,
+  mtprotoUserId,
   qrLoginUrl,
   requestQrLogin,
   resolveMtprotoCredentials,
@@ -30,6 +31,8 @@ function createFakeClient(overrides = {}) {
     disconnected: false,
     connected: false,
     switchedDc: null,
+    resolvedPeers: [],
+    dialogsLoaded: false,
     async connect() {
       client.connected = true;
     },
@@ -47,6 +50,16 @@ function createFakeClient(overrides = {}) {
     },
     async getMe() {
       return { id: 777001 };
+    },
+    // A real GramJS client turns a numeric id into an InputPeer through its
+    // entity cache (empty for a fresh session) and then over the network.
+    async getInputEntity(peer) {
+      client.resolvedPeers.push(peer);
+      return peer;
+    },
+    async getDialogs() {
+      client.dialogsLoaded = true;
+      return [];
     },
     async disconnect() {
       client.disconnected = true;
@@ -230,10 +243,10 @@ test('owner session service: QR start/poll persists to Vault in one transaction,
       txCalls.push('begin');
       const tx = {
         async getOwnerSession() {
-          return { connected: false, ownerUserId: null };
+          return { status: 'disconnected', ownerUserId: null, hasSession: false };
         },
         async getOwnerVaultSecret() {
-          return { status: 'connected', ownerUserId: '777001', sessionString: 'stored-session' };
+          return 'stored-session';
         },
         async createOwnerVaultSecret() {
           return '11111111-1111-4111-8111-111111111111';
@@ -274,7 +287,7 @@ test('owner session service fails closed on invalid credential override', async 
   const repository = {
     async transaction(fn) {
       return fn({
-        async getOwnerSession() { return { connected: false }; },
+        async getOwnerSession() { return { status: 'disconnected', hasSession: false }; },
       });
     },
   };
@@ -301,6 +314,8 @@ test('publisher fails closed when send-as proof, owner identity or destination i
     state: 'approved',
     sourceChatId: '-1002223334445',
     sourceMessageIds: ['55'],
+    stagingChatId: '-1002223334445',
+    stagingMessageIds: ['55'],
     contentKind: 'text',
   };
   const destination = {
@@ -409,9 +424,11 @@ test('publisher forwards with dropAuthor + send-as channel and returns message i
   const submission = {
     id: '22222222-2222-4222-8222-222222222222',
     state: 'publishing',
-    sourceChatId: '-1002223334445',
-    sourceMessageIds: ['55'],
-    contentKind: 'text',
+    sourceChatId: '555001',
+    sourceMessageIds: ['42'],
+    stagingChatId: '-1002223334445',
+    stagingMessageIds: ['55'],
+    contentKind: 'sticker',
   };
   const destination = {
     purpose: 'publish',
@@ -437,9 +454,329 @@ test('publisher forwards with dropAuthor + send-as channel and returns message i
   assert.equal(forward.dropAuthor, true);
   assert.equal(forward.toPeer, -1009998887776);
   assert.equal(forward.fromPeer, -1002223334445);
+  assert.deepEqual(forward.id, [55]);
   assert.equal(forward.sendAs.className, 'Channel');
   assert.ok(Array.isArray(forward.randomId) && forward.randomId.length === 1);
   assert.equal(typeof forward.randomId[0], 'bigint');
+  // Both chats were resolved to input peers before any RPC — a bare numeric id
+  // is not enough for a fresh session whose entity cache is empty.
+  assert.deepEqual(client.resolvedPeers, [-1009998887776, -1002223334445]);
+  assert.equal(client.dialogsLoaded, false, 'a cache hit must not load the dialog list');
+});
+
+test('publisher primes the entity cache with dialogs and stays retryable when a peer cannot be resolved', async () => {
+  const submission = {
+    id: '33333333-3333-4333-8333-333333333333',
+    state: 'publishing',
+    sourceChatId: '-1002223334445',
+    sourceMessageIds: ['55'],
+    stagingChatId: '-1002223334445',
+    stagingMessageIds: ['55'],
+    contentKind: 'text',
+  };
+  const destination = {
+    purpose: 'publish',
+    chatType: 'channel',
+    environment: 'staging',
+    chatId: '-1009998887776',
+    mtprotoPeerId: '1009998887776',
+  };
+  const ownerSession = { status: 'connected', ownerUserId: OWNER_ID };
+  const sendAs = {
+    peers: [{ peer: { className: 'PeerChannel', channelId: '1009998887776' }, allowed: true }],
+    chats: [{ className: 'Channel', id: '1009998887776', accessHash: '999' }],
+  };
+  const forwarded = {
+    className: 'Updates',
+    updates: [{ className: 'UpdateNewMessage', message: { className: 'Message', id: 987654 } }],
+  };
+  const sessionLoader = async () => ({
+    status: 'connected', ownerUserId: OWNER_ID, sessionString: 'stored-session',
+  });
+
+  // (a) The first lookup misses the empty cache; loading the dialogs primes it.
+  const primed = createFakeClient({
+    async invoke(request) {
+      if (request.className === 'channels.GetSendAs') return sendAs;
+      if (request.className === 'messages.ForwardMessages') return forwarded;
+      throw new Error(`unexpected ${request.className}`);
+    },
+  });
+  let lookups = 0;
+  primed.getInputEntity = async (peer) => {
+    primed.resolvedPeers.push(peer);
+    lookups += 1;
+    if (lookups === 1) throw new Error('Could not find the input entity');
+    return peer;
+  };
+  const publisher = createMtprotoPublisher({
+    apiId: API_ID, apiHash: API_HASH, sessionLoader, clientFactory: async () => primed,
+  });
+  const result = await publisher.publish({
+    submission, destination, ownerSession, expectedOwnerUserId: OWNER_ID, now: 1_764_600_000_000,
+  });
+  assert.deepEqual(result.messageIds, [987654]);
+  assert.equal(primed.dialogsLoaded, true);
+  assert.deepEqual(primed.resolvedPeers, [-1009998887776, -1009998887776, -1002223334445]);
+
+  // (b) An unresolvable destination means nothing was sent: the job must stay
+  // retryable instead of freezing the submission as publish_uncertain.
+  const sent = [];
+  const lost = createFakeClient({
+    async invoke(request) {
+      sent.push(request.className);
+      if (request.className === 'channels.GetSendAs') return sendAs;
+      throw new Error(`unexpected ${request.className}`);
+    },
+    async getInputEntity() { throw new Error('Could not find the input entity'); },
+    async getDialogs() { throw new Error('network down'); },
+  });
+  const lostPublisher = createMtprotoPublisher({
+    apiId: API_ID, apiHash: API_HASH, sessionLoader, clientFactory: async () => lost,
+  });
+  await assert.rejects(
+    () => lostPublisher.publish({
+      submission, destination, ownerSession, expectedOwnerUserId: OWNER_ID, now: 1_764_600_000_000,
+    }),
+    (error) => error.code === 'PUBLISH_PREFLIGHT_FAILED' && error.status === 503,
+  );
+  assert.deepEqual(sent, [], 'no forward may be attempted when the destination is unknown');
+});
+
+test('createPublisherFromEnv loads the connected owner session through the Vault accessor', async () => {
+  const seen = [];
+  const client = createFakeClient({
+    async invoke(request) {
+      if (request.className === 'channels.GetSendAs') {
+        return {
+          peers: [{ peer: { className: 'PeerChannel', channelId: '1009998887776' }, allowed: true }],
+          chats: [{ className: 'Channel', id: '1009998887776', accessHash: '999' }],
+        };
+      }
+      if (request.className === 'messages.ForwardMessages') {
+        return {
+          className: 'Updates',
+          updates: [{ className: 'UpdateNewMessage', message: { className: 'Message', id: 987654 } }],
+        };
+      }
+      throw new Error(`unexpected ${request.className}`);
+    },
+  });
+  let connected = true;
+  const repository = {
+    async transaction(work) {
+      return work({
+        // Regression: the loader returned the bare Vault string while loadClient
+        // expects { status, ownerUserId, sessionString }, so every publish was
+        // blocked with PUBLISH_BLOCKED_OWNER_SESSION.
+        async getOwnerSession() {
+          return connected
+            ? { status: 'connected', ownerUserId: OWNER_ID, hasSession: true }
+            : { status: 'disconnected', ownerUserId: null, hasSession: false };
+        },
+        async getOwnerVaultSecret() { return 'vault-session-string'; },
+      });
+    },
+  };
+  const publisher = createPublisherFromEnv({
+    repository,
+    env: {},
+    clientFactory: async (input) => { seen.push(input); return client; },
+  });
+  const submission = {
+    id: '44444444-4444-4444-8444-444444444444',
+    state: 'publishing',
+    sourceChatId: '-1002223334445',
+    sourceMessageIds: ['55'],
+    stagingChatId: '-1002223334445',
+    stagingMessageIds: ['55'],
+    contentKind: 'text',
+  };
+  const destination = {
+    purpose: 'publish',
+    chatType: 'channel',
+    environment: 'staging',
+    chatId: '-1009998887776',
+    mtprotoPeerId: '1009998887776',
+  };
+  const ownerSession = { status: 'connected', ownerUserId: OWNER_ID };
+  const result = await publisher.publish({
+    submission, destination, ownerSession, expectedOwnerUserId: OWNER_ID, now: 1_764_600_000_000,
+  });
+  assert.deepEqual(result.messageIds, [987654]);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].sessionString, 'vault-session-string');
+  assert.equal(seen[0].apiId, 2040, 'the Telegram Desktop pair is the default');
+
+  connected = false;
+  await assert.rejects(
+    () => publisher.publish({
+      submission, destination, ownerSession, expectedOwnerUserId: OWNER_ID, now: 1_764_600_000_000,
+    }),
+    (error) => error.code === 'PUBLISH_BLOCKED_OWNER_SESSION',
+  );
+});
+
+test('QR login separates client, connect and RPC failures and falls back from WSS to TCP', async () => {
+  const originalError = console.error;
+  const logs = [];
+  console.error = (line) => logs.push(String(line));
+  try {
+    // (1) The client could not be built at all (module import, bad options).
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID,
+        apiHash: API_HASH,
+        clientFactory: async () => { throw new Error('Cannot find module telegram'); },
+      }),
+      (error) => error.code === 'MTProto_CLIENT_UNAVAILABLE' && error.status === 503,
+    );
+
+    // (2) Both transports fail to connect.
+    const transports = [];
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID,
+        apiHash: API_HASH,
+        clientFactory: async ({ useWss }) => {
+          transports.push(useWss);
+          return createFakeClient({ async connect() { throw new Error('socket hang up'); } });
+        },
+      }),
+      (error) => error.code === 'MTProto_CONNECT_FAILED' && error.status === 502,
+    );
+    assert.deepEqual(transports, [true, false], 'WSS is tried first, then plain TCP');
+
+    // (3) WSS is blocked but TCP works: the fallback client is used.
+    const fallback = await requestQrLogin({
+      apiId: API_ID,
+      apiHash: API_HASH,
+      clientFactory: async ({ useWss }) => createFakeClient({
+        async connect() {
+          if (useWss) throw new Error('websocket handshake failed');
+          this.connected = true;
+        },
+        async invoke(request) {
+          if (request.className === 'auth.ExportLoginToken') return loginToken('fallback-token');
+          throw new Error(`unexpected ${request.className}`);
+        },
+      }),
+    });
+    assert.equal(fallback.status, 'qr');
+
+    // (4) A pinned transport is not retried on the other one.
+    const pinned = [];
+    await requestQrLogin({
+      apiId: API_ID,
+      apiHash: API_HASH,
+      transport: 'tcp',
+      clientFactory: async ({ useWss }) => {
+        pinned.push(useWss);
+        return createFakeClient({
+          async invoke(request) {
+            if (request.className === 'auth.ExportLoginToken') return loginToken('tcp-token');
+            throw new Error(`unexpected ${request.className}`);
+          },
+        });
+      },
+    });
+    assert.deepEqual(pinned, [false]);
+
+    // (5) The RPC itself failed for a reason that is not flood or credentials.
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID,
+        apiHash: API_HASH,
+        clientFactory: async () => createFakeClient({
+          async invoke() { throw new Error('connection reset'); },
+        }),
+      }),
+      (error) => error.code === 'MTProto_RPC_FAILED' && error.status === 502,
+    );
+
+    // (6) An unexpected result class is still the generic QR failure.
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID,
+        apiHash: API_HASH,
+        clientFactory: async () => createFakeClient({
+          async invoke() { return { className: 'auth.SomethingElse' }; },
+        }),
+      }),
+      (error) => error.code === 'OWNER_QR_FAILED' && error.status === 502,
+    );
+  } finally {
+    console.error = originalError;
+  }
+  // The structured log identifies the phase and never carries session material.
+  assert.ok(logs.length > 0);
+  for (const line of logs) {
+    const entry = JSON.parse(line);
+    assert.match(entry.event, /^owner_qr_/);
+    assert.equal(Object.hasOwn(entry, 'sessionString'), false);
+    assert.doesNotMatch(line, /saved-session-string-not-a-secret-placeholder/);
+  }
+});
+
+test('owner session service reports the repository status and revokes a connected session', async () => {
+  const calls = [];
+  const repository = {
+    async transaction(fn) {
+      return fn({
+        // Regression: the service read `session.connected`, which the repository
+        // never returns, so the panel always showed "disconnected".
+        async getOwnerSession() {
+          return {
+            status: 'connected',
+            ownerUserId: '777001',
+            hasSession: true,
+            connectedAt: '2026-12-01T12:00:00.000Z',
+          };
+        },
+        async getOwnerVaultSecret() { return 'stored-session-string'; },
+        async disconnectOwnerSession(input) { calls.push(['disconnect', input.status]); },
+      });
+    },
+  };
+  const client = createFakeClient({
+    async invoke(request) { calls.push(['invoke', request.className]); return {}; },
+  });
+  const service = createOwnerSessionService({
+    repository, env: {}, clientFactory: async () => client,
+  });
+
+  const status = await service.status();
+  assert.deepEqual(status, {
+    status: 'connected',
+    connected: true,
+    ownerUserId: '777001',
+    connectedAt: '2026-12-01T12:00:00.000Z',
+    loginConfigured: true,
+  });
+
+  const revoked = await service.revokeAndDisconnect();
+  assert.deepEqual(revoked, { status: 'disconnected', revoked: true });
+  assert.deepEqual(calls, [['invoke', 'auth.LogOut'], ['disconnect', 'disconnected']]);
+  assert.equal(client.connected, true, 'LogOut is an RPC: the socket must be open first');
+
+  // A row that is not connected is only marked locally; Telegram is not called.
+  const localCalls = [];
+  const localService = createOwnerSessionService({
+    env: {},
+    clientFactory: async () => { throw new Error('Telegram must not be reached'); },
+    repository: {
+      async transaction(fn) {
+        return fn({
+          async getOwnerSession() { return { status: 'disconnected', hasSession: false }; },
+          async disconnectOwnerSession(input) { localCalls.push(input.status); },
+        });
+      },
+    },
+  });
+  assert.deepEqual(await localService.revokeAndDisconnect(), {
+    status: 'disconnected', connected: false, ownerUserId: null, connectedAt: null, loginConfigured: true,
+  });
+  assert.deepEqual(localCalls, ['disconnected']);
 });
 
 test('createPublisherFromEnv uses default credentials and rejects invalid overrides', () => {
@@ -486,4 +823,11 @@ test('setWebhook/deleteWebhook call the Bot API with the secret and validate inp
     () => api.setWebhook({ url: 'https://panel.example.vercel.app/x', secretToken: 'short' }),
     (error) => error instanceof TelegramBotApiError && error.code === 'TELEGRAM_RESPONSE_INVALID',
   );
+});
+
+test('GramJS long user IDs are accepted without loss of precision', () => {
+  assert.equal(mtprotoUserId({ toString: () => '777001' }), '777001');
+  assert.equal(mtprotoUserId(777001n), '777001');
+  assert.equal(mtprotoUserId(Number.MAX_SAFE_INTEGER + 1), null);
+  assert.equal(mtprotoUserId({ toString: () => 'NaN' }), null);
 });

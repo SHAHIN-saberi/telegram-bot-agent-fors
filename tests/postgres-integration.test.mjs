@@ -373,8 +373,10 @@ test('full migration and repository contracts work against an isolated PostgreSQ
       purpose: 'publish',
       chat_id: '-1001234567890',
       changed_by: account.id,
-      mtproto_peer_id: null,
-      send_as_verified_at: null,
+      // The public channel's handle is the peer the publisher will look for in
+      // channels.getSendAs; without it every publish failed closed.
+      mtproto_peer_id: '@staging_feed',
+      send_as_verified_at: NOW,
     });
 
     const audit = await db.query(`

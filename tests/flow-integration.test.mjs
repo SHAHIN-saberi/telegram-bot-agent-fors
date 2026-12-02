@@ -114,7 +114,7 @@ async function setupDatabase() {
   return db;
 }
 
-test('consent, intake, moderation and queue flow persist end to end without raw content', async () => {
+test('start, intake, moderation and queue flow persist end to end without raw content', async () => {
   const db = await setupDatabase();
   const repository = new PostgresRepository({ pool: pgCompatiblePool(db) });
   const fake = createFakeTelegram();
@@ -174,7 +174,7 @@ test('consent, intake, moderation and queue flow persist end to end without raw 
       now: updateNow,
     });
 
-    // 1) /start enqueues a consent menu; duplicates never create a second job.
+    // 1) /start activates intake without consent; duplicates never toggle it.
     const startUpdate = {
       update_id: 100_001,
       message: {
@@ -188,7 +188,7 @@ test('consent, intake, moderation and queue flow persist end to end without raw 
     const started = await route(startUpdate);
     assert.equal(started.duplicate, false);
     assert.equal(started.jobs.length, 1);
-    assert.equal(started.jobs[0].jobType, 'menu_send');
+    assert.equal(started.jobs[0].jobType, 'notify');
     const duplicateStart = await route(startUpdate);
     assert.equal(duplicateStart.duplicate, true);
 
@@ -196,32 +196,21 @@ test('consent, intake, moderation and queue flow persist end to end without raw 
     assert.equal(summary.claimed, 1);
     assert.equal(summary.completed, 1);
     assert.equal(fake.calls[0][0], 'sendMenu');
-    assert.match(fake.calls[0][2], /شرایط|مدیران/);
+    assert.match(fake.calls[0][2], /در حال ارسال پیام به crush/);
     let user = await repository.transaction((tx) => tx.getTelegramUser(USER_ID));
+    assert.equal(user.flowState, 'active');
+    assert.equal(user.consentAt, null);
+    // /start cancels; another /start opens a new intake session.
+    const canceled = await route({ ...startUpdate, update_id: 100_002 });
+    assert.match(canceled.jobs[0].payload.text, /ارسال لغو شد/);
+    user = await repository.transaction((tx) => tx.getTelegramUser(USER_ID));
     assert.equal(user.flowState, 'awaiting_consent');
-    assert.ok(user.menuMessageId);
-    assert.equal(user.publicNumber, null);
-
-    // 2) Accepting consent assigns a public number and edits the persistent menu.
-    const acceptUpdate = {
-      update_id: 100_002,
-      callback_query: {
-        id: 'cb-accept-1',
-        from: { id: USER_ID, is_bot: false, username: 'alice' },
-        data: 'c:accept',
-        message: { message_id: Number(user.menuMessageId), chat: { id: USER_ID, type: 'private' } },
-      },
-    };
-    const accepted = await route(acceptUpdate);
-    assert.deepEqual(accepted.jobs.map((job) => job.jobType).sort(), ['callback_answer', 'menu_edit']);
+    const reopened = await route({ ...startUpdate, update_id: 100_010 });
+    assert.match(reopened.jobs[0].payload.text, /در حال ارسال/);
     summary = await dispatcher.drain({ limit: 10, maxMs: 4_000 });
     assert.equal(summary.completed, 2);
     user = await repository.transaction((tx) => tx.getTelegramUser(USER_ID));
     assert.equal(user.flowState, 'active');
-    assert.ok(user.publicNumber >= 100_001);
-    assert.ok(fake.calls.some(([name]) => name === 'answerCallback'));
-    assert.ok(fake.calls.some(([name, , , text]) =>
-      name === 'editMenu' && String(text).includes(String(user.publicNumber))));
 
     // 3) Private content creates an intake job; the copy and card are relayed outbox jobs.
     const contentUpdate = {
@@ -251,6 +240,8 @@ test('consent, intake, moderation and queue flow persist end to end without raw 
       name === 'sendMenu' && chatId === STAGING_CHAT && String(text).includes('پرونده'));
     assert.ok(cardCall);
     assert.ok(cardCall[3][0][0].callbackData.startsWith('d:approve:'));
+    assert.equal(cardCall[3][1][0].url, `tg://user?id=${USER_ID}`);
+    assert.ok(fake.calls.some(([name, chatId, text]) => name === 'sendMenu' && String(chatId) === String(USER_ID) && text.includes('در صف بررسی')));
 
     // Raw user text must not exist anywhere in storage.
     const payloadLeak = await db.query(`
@@ -420,9 +411,33 @@ test('consent, intake, moderation and queue flow persist end to end without raw 
       });
       acceptedJobs += flooded.jobs.filter((job) => job.jobType === 'intake_copy').length;
     }
-    // /start and the earlier content message already consumed two slots of the
-    // 24-per-window private message budget.
-    assert.equal(acceptedJobs, 22);
+    // Three distinct /start messages plus the earlier content consume four slots.
+    assert.equal(acceptedJobs, 20);
+
+    // A different sender can cancel without enqueuing content, then submit an album.
+    const other = 555_002;
+    const otherMessage = (updateId, messageId, fields) => ({
+      update_id: updateId,
+      message: { message_id: messageId, chat: { id: other, type: 'private' },
+        from: { id: other, is_bot: false }, ...fields },
+    });
+    await route(otherMessage(300_001, 1, { text: '/start' }));
+    await route(otherMessage(300_002, 2, { text: '/start' }));
+    const ignored = await route(otherMessage(300_003, 3, { sticker: { file_id: 'x' } }));
+    assert.equal(ignored.jobs.some((job) => job.jobType === 'intake_copy'), false);
+    await route(otherMessage(300_004, 4, { text: '/start' }));
+    const firstAlbum = await route(otherMessage(300_005, 5, {
+      media_group_id: 'test-album', photo: [{ file_id: 'x' }],
+    }));
+    const secondAlbum = await route(otherMessage(300_006, 6, {
+      media_group_id: 'test-album', video: { file_id: 'y' },
+    }));
+    assert.equal(firstAlbum.jobs.filter((job) => job.jobType === 'notify').length, 1);
+    assert.equal(secondAlbum.jobs.filter((job) => job.jobType === 'notify').length, 0);
+    await dispatcher.drain({ limit: 100, maxMs: 4_000 });
+    assert.ok(fake.calls.some(([method, chat, from, ids]) => method === 'copyMessages'
+      && chat === STAGING_CHAT && String(from) === String(other)
+      && JSON.stringify(ids) === JSON.stringify(['5', '6'])));
 
     // 10) Owner session lifecycle stores metadata and ciphertext references only.
     const ownerSecretId = await repository.transaction((tx) => tx.createOwnerVaultSecret({

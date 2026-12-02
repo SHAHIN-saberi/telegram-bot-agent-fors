@@ -46,7 +46,33 @@ function rpcErrorMessage(error) {
   return null;
 }
 
-function mapQrError(error) {
+/**
+ * Structural facts only — never messages, hosts, tokens or session data — so the
+ * function log can show *which phase* failed without ever leaking a credential.
+ */
+function logSafeFailure(event, phase, error) {
+  try {
+    const rpc = rpcErrorMessage(error);
+    console.error(JSON.stringify({
+      event,
+      phase,
+      name: typeof error?.name === 'string' ? error.name.slice(0, 64) : 'Error',
+      code: typeof error?.code === 'string' || typeof error?.code === 'number'
+        ? String(error.code).slice(0, 64) : null,
+      rpc: rpc && /^[A-Z0-9_]{1,64}$/.test(rpc) ? rpc : null,
+    }));
+  } catch {
+    // Logging must never change the outcome.
+  }
+}
+
+/**
+ * Map a failure to a code that identifies the phase. The previous single
+ * OWNER_QR_FAILED bucket made a socket failure, a missing client module and an
+ * RPC rejection indistinguishable in the panel and in the logs.
+ */
+function mapPhaseError(error, phase) {
+  if (error instanceof ApplicationError) return error;
   const message = rpcErrorMessage(error);
   if (message) {
     const flood = /^FLOOD_WAIT_(\d+)$/.exec(message);
@@ -55,12 +81,18 @@ function mapQrError(error) {
       return authError('MTProto_API_CREDENTIALS_INVALID', 503);
     }
   }
-  if (error instanceof ApplicationError) return error;
+  if (phase === 'client') return authError('MTProto_CLIENT_UNAVAILABLE', 503);
+  if (phase === 'connect') return authError('MTProto_CONNECT_FAILED', 502);
+  if (phase === 'invoke') return authError('MTProto_RPC_FAILED', 502);
   return authError('OWNER_QR_FAILED', 502);
 }
 
 function defaultClientFactory(credentials) {
-  return async ({ sessionString = '' } = {}) => createGramJsClient({ ...credentials, sessionString });
+  return async ({ sessionString = '', useWss = true } = {}) => createGramJsClient({
+    ...credentials,
+    sessionString,
+    useWss,
+  });
 }
 
 async function disconnectQuietly(client) {
@@ -69,6 +101,35 @@ async function disconnectQuietly(client) {
   } catch {
     // Best effort: a dead socket must never mask the real outcome.
   }
+}
+
+/**
+ * Build a fresh client and open its socket. GramJS invoke() throws
+ * "Cannot send requests while disconnected" without connect(), and a serverless
+ * egress path can reject the WebSocket transport, so the default is WSS with one
+ * automatic retry over plain TCP. `transport` pins a single transport when set.
+ */
+async function createAndConnect({ factory, sessionString, transport = 'auto' }) {
+  const useWssAttempts = transport === 'tcp' ? [false] : transport === 'wss' ? [true] : [true, false];
+  let lastError = null;
+  for (const useWss of useWssAttempts) {
+    let client;
+    try {
+      client = await factory({ sessionString, useWss });
+    } catch (error) {
+      logSafeFailure('owner_qr_client_failed', 'client', error);
+      throw mapPhaseError(error, 'client');
+    }
+    try {
+      await client.connect?.();
+      return client;
+    } catch (error) {
+      lastError = error;
+      logSafeFailure('owner_qr_connect_failed', useWss ? 'wss' : 'tcp', error);
+      await disconnectQuietly(client);
+    }
+  }
+  throw mapPhaseError(lastError, 'connect');
 }
 
 function savedSessionString(client) {
@@ -88,9 +149,37 @@ function qrTokenString(token) {
 }
 
 export function qrLoginUrl(token) {
-  const normalized = qrTokenString(token);
-  if (!normalized) throw authError('OWNER_QR_FAILED', 502);
-  return `tg://login?token=${normalized}`;
+  // Already base64url-normalized by requestQrLogin/pollQrLogin.
+  if (typeof token !== 'string' || !/^[A-Za-z0-9_-]+$/.test(token)) {
+    throw authError('OWNER_QR_FAILED', 502);
+  }
+  return `tg://login?token=${token}`;
+}
+
+async function loadApi() {
+  try {
+    const { Api } = await import('telegram/tl/index.js');
+    if (!Api) throw new Error('telegram/tl did not expose Api');
+    return Api;
+  } catch (error) {
+    logSafeFailure('owner_qr_client_failed', 'client', error);
+    throw mapPhaseError(error, 'client');
+  }
+}
+
+async function exportLoginToken(client, credentials) {
+  const Api = await loadApi();
+  try {
+    return await client.invoke(new Api.auth.ExportLoginToken({
+      apiId: credentials.apiId,
+      apiHash: credentials.apiHash,
+      exceptIds: [],
+    }));
+  } catch (error) {
+    if (error instanceof ApplicationError) throw error;
+    logSafeFailure('owner_qr_invoke_failed', 'invoke', error);
+    throw mapPhaseError(error, 'invoke');
+  }
 }
 
 /**
@@ -103,24 +192,15 @@ export function qrLoginUrl(token) {
  * one export per invocation; the panel refreshes the QR whenever the token
  * rotates and polls until auth.loginTokenSuccess arrives.
  */
-export async function requestQrLogin({ apiId, apiHash, sessionString = '', clientFactory } = {}) {
+export async function requestQrLogin({
+  apiId, apiHash, sessionString = '', clientFactory, transport = 'auto',
+} = {}) {
   const credentials = assertApiCredentials({ apiId, apiHash });
   const factory = clientFactory ?? defaultClientFactory(credentials);
-  const client = await factory({ sessionString });
+  const client = await createAndConnect({ factory, sessionString, transport });
   try {
-    // GramJS invoke() throws "Cannot send requests while disconnected"
-    // unless the socket is up — connect first (fresh client per step).
-    await client.connect?.();
-    const { Api } = await import('telegram/tl/index.js');
-    const result = await client.invoke(new Api.auth.ExportLoginToken({
-      apiId: credentials.apiId,
-      apiHash: credentials.apiHash,
-      exceptIds: [],
-    }));
+    const result = await exportLoginToken(client, credentials);
     return interpretExportResult(result, client);
-  } catch (error) {
-    if (error instanceof ApplicationError) throw error;
-    throw mapQrError(error);
   } finally {
     await disconnectQuietly(client);
   }
@@ -129,28 +209,31 @@ export async function requestQrLogin({ apiId, apiHash, sessionString = '', clien
 // Polls the same auth session. Returns:
 //   { status: 'qr', token, expiresAt, sessionString }  — not scanned yet (token may rotate)
 //   { status: 'connected', ownerUserId, sessionString } — scan confirmed
-export async function pollQrLogin({ apiId, apiHash, sessionString, clientFactory } = {}) {
+export async function pollQrLogin({
+  apiId, apiHash, sessionString, clientFactory, transport = 'auto',
+} = {}) {
   if (typeof sessionString !== 'string' || sessionString.length < 1) {
     throw authError('OWNER_LOGIN_EXPIRED', 409);
   }
   const credentials = assertApiCredentials({ apiId, apiHash });
   const factory = clientFactory ?? defaultClientFactory(credentials);
-  const client = await factory({ sessionString });
+  const client = await createAndConnect({ factory, sessionString, transport });
   try {
-    await client.connect?.();
-    const { Api } = await import('telegram/tl/index.js');
-    const result = await client.invoke(new Api.auth.ExportLoginToken({
-      apiId: credentials.apiId,
-      apiHash: credentials.apiHash,
-      exceptIds: [],
-    }));
+    const result = await exportLoginToken(client, credentials);
     return interpretExportResult(result, client);
-  } catch (error) {
-    if (error instanceof ApplicationError) throw error;
-    throw mapQrError(error);
   } finally {
     await disconnectQuietly(client);
   }
+}
+
+// GramJS TL long values are big-integer objects, not JavaScript numbers.
+export function mtprotoUserId(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number' && (!Number.isSafeInteger(value) || value <= 0)) return null;
+  let text;
+  try { text = String(value); } catch { return null; }
+  if (!/^[1-9]\d{0,18}$/.test(text) || BigInt(text) > 9223372036854775807n) return null;
+  return text;
 }
 
 async function interpretExportResult(result, client) {
@@ -160,7 +243,7 @@ async function interpretExportResult(result, client) {
   if (className === 'auth.LoginTokenSuccess'
       && result.authorization?.className === 'auth.Authorization') {
     const user = result.authorization.user;
-    const ownerUserId = user && typeof user.id === 'number' ? String(user.id) : null;
+    const ownerUserId = mtprotoUserId(user?.id);
     if (!ownerUserId) throw authError('OWNER_QR_FAILED', 502);
     return Object.freeze({
       status: 'connected',
@@ -174,9 +257,15 @@ async function interpretExportResult(result, client) {
     // exactly like GramJS signInUserWithQrCode does.
     const dcId = result.dcId;
     const migrateToken = result.token;
-    if (typeof client._switchDC === 'function') await client._switchDC(dcId);
-    const imported = await client.invoke(new Api.auth.ImportLoginToken({ token: migrateToken }));
-    return interpretExportResult(imported, client);
+    try {
+      if (typeof client._switchDC === 'function') await client._switchDC(dcId);
+      const imported = await client.invoke(new Api.auth.ImportLoginToken({ token: migrateToken }));
+      return interpretExportResult(imported, client);
+    } catch (error) {
+      if (error instanceof ApplicationError) throw error;
+      logSafeFailure('owner_qr_invoke_failed', 'invoke', error);
+      throw mapPhaseError(error, 'invoke');
+    }
   }
 
   if (className === 'auth.LoginToken') {
@@ -199,8 +288,15 @@ export async function revokeOwnerSession({ apiId, apiHash, sessionString, client
   const credentials = assertApiCredentials({ apiId, apiHash });
   if (typeof sessionString !== 'string' || sessionString.length < 1) return false;
   const factory = clientFactory ?? defaultClientFactory(credentials);
-  const client = await factory({ sessionString });
+  let client;
   try {
+    client = await factory({ sessionString });
+  } catch {
+    return false;
+  }
+  try {
+    // LogOut is an RPC like any other: it needs an open socket first.
+    await client.connect?.();
     const { Api } = await import('telegram/tl/index.js');
     await client.invoke(new Api.auth.LogOut({}));
     return true;
@@ -224,11 +320,11 @@ export async function loadGramJs() {
   return Object.freeze({ TelegramClient, StringSession, Api });
 }
 
-export async function createGramJsClient({ apiId, apiHash, sessionString = '' }) {
+export async function createGramJsClient({ apiId, apiHash, sessionString = '', useWss = true }) {
   const { TelegramClient, StringSession } = await loadGramJs();
   const client = new TelegramClient(new StringSession(sessionString), apiId, apiHash, {
     connectionRetries: 3,
-    useWSS: true,
+    useWSS: useWss,
     autoReconnect: false,
   });
   if (!client.session) throw new ApplicationError('MTProto_CLIENT_UNAVAILABLE', 503);

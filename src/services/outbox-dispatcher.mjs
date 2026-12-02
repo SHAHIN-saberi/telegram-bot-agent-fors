@@ -1,19 +1,19 @@
 import { randomBytes } from 'node:crypto';
 import { ApplicationError } from '../domain/errors.mjs';
 import { TelegramBotApiError } from '../integrations/telegram-bot-api.mjs';
-import { menuButtonsFor, menuTextFor } from '../domain/user-flow.mjs';
 import { normalizePositiveTelegramId, normalizeTelegramChatId } from '../domain/telegram-updates.mjs';
 
 const MAX_ATTEMPTS = 8;
 const BLOCKED_PUBLISH_DELAY_MS = 5 * 60 * 1000;
 const BOT_NOT_CONFIGURED_DELAY_MS = 60 * 1000;
 
-function decisionButtons(submissionId) {
+function decisionButtons(submissionId, userId) {
   return [
     [
       { text: '✓ تأیید و انتشار', callbackData: `d:approve:${submissionId}` },
       { text: '✗ رد', callbackData: `d:reject:${submissionId}` },
     ],
+    [{ text: 'پروفایل فرستنده', url: `tg://user?id=${normalizePositiveTelegramId(userId)}` }],
   ];
 }
 
@@ -89,16 +89,16 @@ export function createOutboxDispatcher({
   async function handleMenu(job) {
     validatePayload(job.payload, ['userId', 'page']);
     const userId = normalizePositiveTelegramId(job.payload.userId);
-    const requestedPage = String(job.payload.page);
     const telegram = await requireTelegram();
     const state = await repository.transaction(async (tx) => {
       const user = await tx.getTelegramUser(userId);
       if (!user) return null;
-      const effectivePage = user.flowState === 'active'
-        ? requestedPage
-        : (['consent', 'declined'].includes(requestedPage) ? requestedPage : 'consent');
-      const text = menuTextFor(effectivePage, { publicNumber: user.publicNumber });
-      const buttons = menuButtonsFor(effectivePage);
+      // Jobs created before the flow change must never show the old consent prompt.
+      const effectivePage = 'main';
+      const text = user.flowState === 'active'
+        ? 'در حال ارسال پیام به crush\n\nبرای لغو ارسال /start'
+        : 'برای ارسال پیام ابتدا /start را بزنید.';
+      const buttons = [];
 
       if (user.menuMessageId && user.menuChatId) {
         try {
@@ -188,7 +188,8 @@ export function createOutboxDispatcher({
         || job.payload.messageIds.length > 100) {
       return outcome('fail', { lastError: 'JOB_PAYLOAD_INVALID', giveUp: true });
     }
-    const messageIds = job.payload.messageIds.map((id) => normalizePositiveTelegramId(id));
+    const messageIds = job.payload.messageIds.map((id) => normalizePositiveTelegramId(id))
+      .sort((a, b) => BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0);
     const kind = typeof job.payload.kind === 'string' ? job.payload.kind.slice(0, 32) : null;
     const mediaGroupId = typeof job.payload.mediaGroupId === 'string'
       ? job.payload.mediaGroupId.slice(0, 64)
@@ -279,6 +280,7 @@ export function createOutboxDispatcher({
     const albumLine = submission.mediaGroupId ? '\nنوع: آلبوم چندرسانه‌ای' : `\nنوع: ${kindLabel}`;
     return `📋 پرونده #${submission.publicCaseNumber}${albumLine}\n`
       + `فرستنده: ${senderLine} (شناسه: ${submission.sourceUserId})${numberLine}\n`
+      + `پروفایل: tg://user?id=${normalizePositiveTelegramId(submission.sourceUserId)}\n`
       + `زمان: ${submission.createdAt}`;
   }
 
@@ -298,7 +300,7 @@ export function createOutboxDispatcher({
     const sent = await telegram.sendMenu({
       chatId: submission.stagingChatId,
       text,
-      buttons: decisionButtons(submission.id),
+      buttons: decisionButtons(submission.id, submission.sourceUserId),
     });
     await repository.transaction((tx) => tx.setSubmissionStagingCard({
       submissionId,

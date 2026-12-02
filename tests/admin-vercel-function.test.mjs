@@ -64,11 +64,15 @@ test('nested bot disconnect route uses the same authenticated admin handler', as
   assert.equal(endpoint.config.api.bodyParser, false);
 });
 
-test('multi-segment /api paths are rewritten to the catch-all function', async () => {
+test('multi-segment /api/admin paths are rewritten to the admin catch-all function', async () => {
   const config = JSON.parse(await readFile(new URL('../vercel.json', import.meta.url), 'utf8'));
   assert.ok(
-    config.rewrites.some((rule) => rule.source === '/api/:path*' && rule.destination === '/api/[...path]'),
+    config.rewrites.some((rule) => rule.source === '/api/admin/:path*' && rule.destination === '/api/admin/[...path]'),
     'plain Vercel catch-alls match only one segment; nested admin paths (qr/start, webhook/enable, …) need this rewrite',
+  );
+  assert.ok(
+    !config.rewrites.some((rule) => rule.source === '/api/:path*'),
+    'a blanket /api rewrite diverts EVERY api path (session, login, cron, webhook) to the nonexistent api/[...path] function and 404s the whole API',
   );
 });
 

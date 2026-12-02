@@ -20,8 +20,8 @@
       "destination": "/api/webhooks/telegram"
     },
     {
-      "source": "/api/:path*",
-      "destination": "/api/[...path]"
+      "source": "/api/admin/:path*",
+      "destination": "/api/admin/[...path]"
     }
   ],
   "headers": [

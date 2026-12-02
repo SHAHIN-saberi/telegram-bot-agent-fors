@@ -701,15 +701,18 @@ async function refreshSubmissions() {
     const result = await api(`/api/admin/submissions${query}`);
     const submissions = Array.isArray(result.submissions) ? result.submissions : [];
     if (submissions.length === 0) {
-      list.replaceChildren(el('li', 'data-empty', 'پرونده‌ای در این وضعیت نیست.'));
+      list.replaceChildren(el('li', 'data-empty', filter && filter !== 'all'
+        ? 'پرونده‌ای در این وضعیت نیست.'
+        : 'هنوز پیامی دریافت نشده است؛ پس از فعال‌سازی Webhook و ارسال پیام توسط کاربران، همین‌جا نمایش داده می‌شود.'));
       return;
     }
     list.replaceChildren(...submissions.map((submission) => {
       const row = el('li');
       const main = el('div', 'data-main');
       const title = el('strong', null, `پرونده #${submission.publicCaseNumber ?? '—'}`);
+      const sender = submission.sourceUserId ? ` · فرستنده: ${submission.sourceUserId}` : '';
       main.append(title, el('span', 'data-meta',
-        `${STATE_LABELS[submission.state] ?? submission.state} · ${submission.contentKind ?? '—'} · ${new Date(submission.createdAt).toLocaleString('fa-IR')}`));
+        `${STATE_LABELS[submission.state] ?? submission.state} · ${submission.contentKind ?? '—'} · ${new Date(submission.createdAt).toLocaleString('fa-IR')}${sender}`));
       const actions = el('div', 'data-actions');
       const chip = el('span', `state-chip is-${submission.state}`, STATE_LABELS[submission.state] ?? submission.state);
       actions.append(chip);

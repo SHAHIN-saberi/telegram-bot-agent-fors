@@ -490,14 +490,35 @@ async function refreshWebhookStatus() {
     const result = await api('/api/admin/webhook');
     const hook = result.webhook ?? {};
     const label = document.getElementById('webhook-status');
-    if (hook.enabled) {
-      label.textContent = 'فعال';
-      document.getElementById('enable-webhook').hidden = true;
-      document.getElementById('disable-webhook').hidden = false;
+    const enable = document.getElementById('enable-webhook');
+    const disable = document.getElementById('disable-webhook');
+    const flagOn = hook.enabled === true;
+    label.classList.remove('is-warning');
+    if (hook.registered === true && flagOn) {
+      label.textContent = hook.pendingUpdateCount > 0
+        ? `فعال (${hook.pendingUpdateCount} پیام در صف)`
+        : 'فعال';
+      enable.hidden = true;
+      disable.hidden = false;
+    } else if (hook.registered === true) {
+      label.textContent = 'ثبت شده؛ پرچم محیطی خاموش است';
+      label.classList.add('is-warning');
+      enable.hidden = true;
+      disable.hidden = false;
+    } else if (hook.liveState === 'unavailable' || hook.liveState === 'bot_missing') {
+      label.textContent = hook.liveState === 'bot_missing' ? 'بات تنظیم نشده' : 'بررسی تلگرام ناموفق';
+      label.classList.add('is-warning');
+      enable.hidden = false;
+      disable.hidden = true;
+    } else if (flagOn) {
+      label.textContent = 'ثبت نشده در تلگرام';
+      label.classList.add('is-warning');
+      enable.hidden = false;
+      disable.hidden = true;
     } else {
       label.textContent = hook.secretConfigured === false ? 'غیرفعال (رمز محیطی موجود نیست)' : 'غیرفعال';
-      document.getElementById('enable-webhook').hidden = false;
-      document.getElementById('disable-webhook').hidden = true;
+      enable.hidden = false;
+      disable.hidden = true;
     }
   } catch {
     document.getElementById('webhook-status').textContent = '—';

@@ -242,6 +242,7 @@ button:disabled { opacity: .65; cursor: wait; }
 .webhook-row > div:first-child span { color: #8593a9; font-size: 9px; }
 .webhook-row > div:first-child strong { color: #cdd8ea; font-size: 10px; }
 .webhook-row .panel-actions { margin-top: 0; min-height: 36px; justify-content: flex-end; }
+.webhook-row strong.is-warning { color: #eab556; }
 
 /* Owner QR login block. */
 .owner-qr { display: grid; justify-items: center; gap: 10px; padding: 14px 0 4px; }

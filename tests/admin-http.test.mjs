@@ -139,11 +139,15 @@ test('webhook activation routes gate on session/CSRF/step-up and call Telegram w
     async getActiveBotToken() {
       return '123456:active-bot-token';
     },
-    async appendAudit(event) {
-      audits.push(event);
-    },
-    async transaction() {
-      throw new Error('webhook routes must not open a transaction');
+    async transaction(work) {
+      // Regression: appendAudit lives on the transaction object only — calling
+      // repository.appendAudit directly threw a raw TypeError and 500'd every
+      // webhook enable/disable/drain in production.
+      return work({
+        async appendAudit(event) {
+          audits.push(event);
+        },
+      });
     },
   };
   const authService = {
@@ -168,6 +172,10 @@ test('webhook activation routes gate on session/CSRF/step-up and call Telegram w
     async deleteWebhook(input) {
       telegramCalls.push({ method: 'deleteWebhook', token, input });
       return true;
+    },
+    async getWebhookInfo() {
+      telegramCalls.push({ method: 'getWebhookInfo', token });
+      return { url: `${ORIGIN}/webhooks/telegram`, pendingUpdateCount: 0, lastErrorMessage: null };
     },
   });
   const env = { TELEGRAM_WEBHOOK_SECRET: 'whsec_test_secret_value', TELEGRAM_WEBHOOK_ENABLED: '1' };
@@ -197,30 +205,34 @@ test('webhook activation routes gate on session/CSRF/step-up and call Telegram w
   assert.equal(status.json.webhook.enabled, true);
   assert.equal(status.json.webhook.secretConfigured, true);
   assert.equal(status.json.webhook.url, `${ORIGIN}/webhooks/telegram`);
+  assert.equal(status.json.webhook.registered, true, 'status must reflect live Telegram state');
+  assert.equal(status.json.webhook.liveState, 'ok');
 
   const rejected = await invoke('POST', '/api/admin/webhook/enable', {
     headers: { origin: ORIGIN, cookie, 'content-type': 'application/json' },
   });
   assert.equal(rejected.status, 403);
-  assert.equal(telegramCalls.length, 0, 'no Telegram call without CSRF');
+  assert.equal(telegramCalls.filter((c) => c.method === 'setWebhook').length, 0, 'no Telegram call without CSRF');
 
   const enabled = await invoke('POST', '/api/admin/webhook/enable', {
     headers: authHeaders, body: {},
   });
   assert.equal(enabled.status, 200);
   assert.equal(enabled.json.webhook.enabled, true);
-  assert.equal(telegramCalls[0].method, 'setWebhook');
-  assert.equal(telegramCalls[0].token, '123456:active-bot-token');
-  assert.equal(telegramCalls[0].input.url, `${ORIGIN}/webhooks/telegram`);
-  assert.equal(telegramCalls[0].input.secretToken, env.TELEGRAM_WEBHOOK_SECRET);
-  assert.deepEqual(telegramCalls[0].input.allowedUpdates, ['message', 'channel_post', 'callback_query']);
+  const setCalls = telegramCalls.filter((c) => c.method === 'setWebhook');
+  assert.equal(setCalls.length, 1);
+  assert.equal(setCalls[0].token, '123456:active-bot-token');
+  assert.equal(setCalls[0].input.url, `${ORIGIN}/webhooks/telegram`);
+  assert.equal(setCalls[0].input.secretToken, env.TELEGRAM_WEBHOOK_SECRET);
+  assert.deepEqual(setCalls[0].input.allowedUpdates, ['message', 'channel_post', 'callback_query']);
   assert.equal(audits[0].action, 'webhook.enable');
 
   const disabled = await invoke('POST', '/api/admin/webhook/disable', {
     headers: authHeaders, body: {},
   });
   assert.equal(disabled.status, 200);
-  assert.equal(telegramCalls[1].method, 'deleteWebhook');
+  const delCalls = telegramCalls.filter((c) => c.method === 'deleteWebhook');
+  assert.equal(delCalls.length, 1);
   assert.equal(audits[1].action, 'webhook.disable');
 
   const wrongMethod = await invoke('GET', '/api/admin/webhook/enable', { headers: { cookie } });

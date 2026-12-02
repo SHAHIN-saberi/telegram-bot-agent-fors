@@ -117,11 +117,16 @@ export function createMtprotoPublisher({
     }
     if (!clientPromise) {
       connectedOwnerUserId = session.ownerUserId;
-      clientPromise = (async () => clientFactory({
-        apiId,
-        apiHash,
-        sessionString: session.sessionString,
-      }))().catch((error) => {
+      clientPromise = (async () => {
+        const client = await clientFactory({
+          apiId,
+          apiHash,
+          sessionString: session.sessionString,
+        });
+        // GramJS invoke() requires an open socket (same as the QR login steps).
+        await client.connect?.();
+        return client;
+      })().catch((error) => {
         clientPromise = null;
         connectedOwnerUserId = null;
         throw publishError('MTProto_CLIENT_UNAVAILABLE', 503, { cause: error });

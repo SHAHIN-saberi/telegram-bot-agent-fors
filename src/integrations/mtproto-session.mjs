@@ -108,6 +108,9 @@ export async function requestQrLogin({ apiId, apiHash, sessionString = '', clien
   const factory = clientFactory ?? defaultClientFactory(credentials);
   const client = await factory({ sessionString });
   try {
+    // GramJS invoke() throws "Cannot send requests while disconnected"
+    // unless the socket is up — connect first (fresh client per step).
+    await client.connect?.();
     const { Api } = await import('telegram/tl/index.js');
     const result = await client.invoke(new Api.auth.ExportLoginToken({
       apiId: credentials.apiId,
@@ -134,6 +137,7 @@ export async function pollQrLogin({ apiId, apiHash, sessionString, clientFactory
   const factory = clientFactory ?? defaultClientFactory(credentials);
   const client = await factory({ sessionString });
   try {
+    await client.connect?.();
     const { Api } = await import('telegram/tl/index.js');
     const result = await client.invoke(new Api.auth.ExportLoginToken({
       apiId: credentials.apiId,

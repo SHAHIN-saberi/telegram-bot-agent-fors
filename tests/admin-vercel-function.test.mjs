@@ -72,18 +72,12 @@ test('multi-segment /api paths are rewritten to the catch-all function', async (
   );
 });
 
-test('every nested admin endpoint is an explicit function re-exporting the shared handler', async () => {
-  const endpoints = [
-    'api/admin/owner-session/qr/start.mjs',
-    'api/admin/owner-session/qr/poll.mjs',
-    'api/admin/owner-session/cancel.mjs',
-    'api/admin/owner-session/disconnect.mjs',
-    'api/admin/webhook/enable.mjs',
-    'api/admin/webhook/disable.mjs',
-    'api/admin/bot-token/disconnect.mjs',
-    'api/admin/submission-decision.mjs',
-  ];
-  for (const path of endpoints) {
+test('existing explicit nested admin endpoints re-export the shared handler', async () => {
+  // NOTE: do not add more explicit function files casually — the Hobby plan
+  // caps serverless functions per deployment (build error
+  // exceeded_serverless_functions_per_deployment). Multi-segment routing is
+  // covered by the /api/:path* rewrite asserted above.
+  for (const path of ['api/admin/bot-token/disconnect.mjs', 'api/admin/submission-decision.mjs']) {
     const endpoint = await import(`../${path}`);
     assert.equal(endpoint.default, adminApi, `${path} must serve through the shared admin handler`);
     assert.equal(endpoint.config.api.bodyParser, false, path);

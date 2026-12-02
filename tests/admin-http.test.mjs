@@ -376,3 +376,60 @@ test('QR owner-login routes seal state in a cookie and never expose the session'
   assert.match(polled.headers['set-cookie'], /Max-Age=0/, 'connected must clear the sealed cookie');
   assert.doesNotMatch(polled.body, /unauthorized-auth-session-sentinel/);
 });
+
+test('GET /api/admin/destinations uses the repository destination-bindings query', async () => {
+  const secrets = createSessionSecrets();
+  const sessionHash = hashSessionToken(secrets.sessionToken);
+  const session = {
+    adminId: '20000000-0000-4000-8000-000000000004',
+    username: 'operator',
+    role: 'superadmin',
+    active: true,
+    authLevel: 'full',
+    stepUpVerifiedAt: new Date().toISOString(),
+    mustRotateCredentials: false,
+    csrfTokenHash: hashCsrfToken(secrets.csrfToken),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const row = Object.freeze({
+    environment: 'production',
+    purpose: 'publish',
+    chatId: '-1001234567890',
+    chatType: 'channel',
+    title: 'Sample channel',
+    username: null,
+    active: true,
+    verifiedAt: null,
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  });
+  const repository = {
+    async getAdminSession(receivedHash) {
+      return receivedHash.equals(sessionHash) ? session : null;
+    },
+    async transaction(work) {
+      return work({
+        // Regression: the route used to call a nonexistent listDestinations()
+        // and every GET /destinations returned INTERNAL_ERROR in production.
+        async listDestinationBindings() { return [row]; },
+      });
+    },
+  };
+  const handler = createAdminHandler({
+    authService: { async requireFullSession() { return { sessionTokenHash: sessionHash, session }; } },
+    botIntegrationService: { async getStatus() { return { configured: false, status: 'not_configured' }; } },
+    repository,
+    config: CONFIG,
+  });
+  const result = {};
+  const req = { method: 'GET', url: '/api/admin/destinations', headers: { cookie: `__Host-panel_session=${secrets.sessionToken}` }, resume() {} };
+  const res = {
+    writeHead(status, headers) { result.status = status; result.headers = headers; },
+    end(body) { result.body = body; },
+  };
+  await handler(req, res);
+  result.json = JSON.parse(result.body);
+  assert.equal(result.status, 200);
+  assert.equal(result.json.ok, true);
+  assert.equal(result.json.destinations.length, 1);
+  assert.deepEqual(result.json.destinations[0], row);
+});

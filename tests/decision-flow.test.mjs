@@ -170,3 +170,16 @@ test('the consent and menu callbacks are gone; only decision callbacks decode', 
   assert.equal(FLOW_TEXTS.active, 'در حال ارسال پیام به crush\n\nبرای لغو ارسال /start');
   assert.equal(FLOW_TEXTS.sent, 'پیام ارسال شد');
 });
+
+test('every failure the sender can see is one neutral sentence without group or admin wording', () => {
+  const problem = 'مشکلی هست. مجدداً بعد از کمی وقت دوباره تست کنید.';
+  for (const key of ['intakeClosed', 'sendFailed', 'received']) {
+    assert.equal(FLOW_TEXTS[key], problem, key);
+  }
+  // Everything except the after-the-fact verdict notices must stay silent about how
+  // the message is handled behind the bot.
+  for (const key of ['active', 'cancelled', 'startRequired', 'unsupported', 'intakeClosed', 'sent',
+    'sendFailed', 'received', 'expiredButton']) {
+    assert.equal(/گروه|بررسی|مدیر|تأیید|تایید|ادمین/.test(FLOW_TEXTS[key]), false, key);
+  }
+});

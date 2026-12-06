@@ -304,7 +304,10 @@ export function createAdminAuthHandler({ service, repository, config } = {}) {
       const code = requestError instanceof ApplicationError
         ? requestError.code
         : 'INTERNAL_ERROR';
-      send(res, status, { error: /^[A-Z0-9_]{1,80}$/.test(code) ? code : 'INTERNAL_ERROR' });
+      // Error codes are identifiers such as MTProto_CONNECT_FAILED: letters, digits and
+      // underscores only. The previous uppercase-only pattern silently replaced every
+      // mixed-case code with INTERNAL_ERROR, so the panel could never explain them.
+      send(res, status, { error: /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'INTERNAL_ERROR' });
     }
   };
 }

@@ -717,7 +717,8 @@ test('a rejected copy tells the sender, and a channel without posting rights sta
     summary = await dispatcher.drain({ limit: 10, maxMs: 4_000 });
     assert.equal(summary.failed, 1);
     assert.ok(fake.calls.some(([name, chatId, text]) =>
-      name === 'sendMenu' && String(chatId) === String(other) && String(text).includes('ارسال انجام نشد')));
+      name === 'sendMenu' && String(chatId) === String(other)
+      && text === 'مشکلی هست. مجدداً بعد از کمی وقت دوباره تست کنید.'));
     assert.equal(fake.calls.some(([name, chatId, text]) =>
       name === 'sendMenu' && String(chatId) === String(other) && text === 'پیام ارسال شد'), false);
   } finally {

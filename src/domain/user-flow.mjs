@@ -12,16 +12,22 @@ const LEGACY_CALLBACK_SCOPES = new Set(['c', 'm']);
 export const IDLE_FLOW_STATE = 'awaiting_consent';
 export const ACTIVE_FLOW_STATE = 'active';
 
+// Every failure the sender can see uses this one neutral sentence. A sender must
+// never learn that a review group or an approving admin exists behind the bot.
+const PROBLEM_TEXT = 'مشکلی هست. مجدداً بعد از کمی وقت دوباره تست کنید.';
+
 /** Every user-facing sentence of the private-chat flow lives here. */
 export const FLOW_TEXTS = Object.freeze({
   active: 'در حال ارسال پیام به crush\n\nبرای لغو ارسال /start',
   cancelled: 'ارسال لغو شد. برای ارسال دوباره /start را بزنید.',
   startRequired: 'برای ارسال پیام ابتدا /start را بزنید.',
   unsupported: 'این نوع پیام پشتیبانی نمی‌شود. متن، عکس، ویدیو، صدا، سند، استیکر، نظرسنجی یا آلبوم بفرستید.',
-  intakeClosed: 'ارسال موقتاً غیرفعال است؛ گروه بررسی هنوز به بات متصل نشده است.',
+  // The destination is missing, the copy was refused, or the outcome is unknown:
+  // all three are "something went wrong, try again later" for the sender.
+  intakeClosed: PROBLEM_TEXT,
   sent: 'پیام ارسال شد',
-  sendFailed: 'ارسال انجام نشد؛ لطفاً دوباره تلاش کنید یا به مدیر اطلاع دهید.',
-  received: 'پیام شما دریافت شد.',
+  sendFailed: PROBLEM_TEXT,
+  received: PROBLEM_TEXT,
   approved: 'پیام شما تأیید شد و در کانال منتشر می‌شود.',
   rejected: 'پیام شما رد شد.',
   published: 'پیام شما در کانال منتشر شد ✅',

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createAdminHandler } from '../src/http/admin-routes.mjs';
 import { hashCsrfToken, hashSessionToken } from '../src/security/admin-auth.mjs';
 import { createSessionSecrets } from '../src/security/admin-auth.mjs';
+import { ApplicationError } from '../src/domain/errors.mjs';
 
 const ORIGIN = 'https://panel.example.vercel.app';
 const CONFIG = { origin: ORIGIN, secureCookies: true };
@@ -601,4 +602,97 @@ test('POST /api/admin/drain reports and audits the real dispatcher summary', asy
   assert.deepEqual(audits[0].metadata, {
     claimed: 1, completed: 1, deferred: 0, failed: 0, uncertain: 0,
   });
+});
+
+test('owner login failures reach the panel as their own codes, never as INTERNAL_ERROR', async () => {
+  const secrets = createSessionSecrets();
+  const sessionHash = hashSessionToken(secrets.sessionToken);
+  const session = {
+    adminId: '20000000-0000-4000-8000-000000000005',
+    username: 'operator',
+    role: 'superadmin',
+    active: true,
+    authLevel: 'full',
+    stepUpVerifiedAt: new Date().toISOString(),
+    mustRotateCredentials: false,
+    csrfTokenHash: hashCsrfToken(secrets.csrfToken),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const repository = {
+    async getAdminSession(receivedHash) {
+      return receivedHash.equals(sessionHash) ? session : null;
+    },
+    async transaction() {
+      throw new Error('injected owner service must own all transactions');
+    },
+  };
+  const authService = {
+    async requireFullSession() { return { sessionTokenHash: sessionHash, session }; },
+    async requireFreshStepUp() { return true; },
+  };
+  const botIntegrationService = {
+    async getStatus() { return { configured: true, status: 'active', username: 'sample_bot' }; },
+  };
+  const headers = {
+    origin: ORIGIN,
+    cookie: `__Host-panel_session=${secrets.sessionToken}; __Host-panel_csrf=${secrets.csrfToken}`,
+    'content-type': 'application/json',
+    'x-csrf-token': secrets.csrfToken,
+  };
+
+  async function startWith(startQrLogin) {
+    const handler = createAdminHandler({
+      authService,
+      botIntegrationService,
+      repository,
+      config: { ...CONFIG, rateLimitSecret: 'r'.repeat(48) },
+      ownerSessionService: {
+        async status() { return { status: 'disconnected', connected: false }; },
+        startQrLogin,
+        async pollQrLogin() { throw new Error('unused'); },
+        async revokeAndDisconnect() { return { status: 'disconnected', revoked: false }; },
+      },
+      env: {},
+    });
+    const result = {};
+    const req = { method: 'POST', url: '/api/admin/owner-session/qr/start', headers, body: {}, resume() {} };
+    const res = {
+      writeHead(status, responseHeaders) { result.status = status; result.headers = responseHeaders; },
+      end(content) { result.body = content; },
+    };
+    await handler(req, res);
+    return { status: result.status, json: JSON.parse(result.body) };
+  }
+
+  const originalError = console.error;
+  const logs = [];
+  console.error = (line) => logs.push(String(line));
+  try {
+    // Regression: the response filter only accepted uppercase codes, so every
+    // MTProto_* failure was rewritten to INTERNAL_ERROR and the panel could not
+    // explain why the QR login kept failing.
+    for (const [code, status] of [
+      ['MTProto_CONNECT_FAILED', 502],
+      ['MTProto_CLIENT_UNAVAILABLE', 503],
+      ['MTProto_RPC_FAILED', 502],
+      ['FLOOD_WAIT_30', 429],
+    ]) {
+      const response = await startWith(async () => { throw new ApplicationError(code, status); });
+      assert.equal(response.status, status);
+      assert.deepEqual(response.json, { error: code });
+    }
+
+    // Anything unexpected inside the login steps gets one explicit code.
+    const unexpected = await startWith(async () => { throw new TypeError('boom'); });
+    assert.equal(unexpected.status, 502);
+    assert.deepEqual(unexpected.json, { error: 'OWNER_LOGIN_FAILED' });
+  } finally {
+    console.error = originalError;
+  }
+  for (const line of logs) {
+    const entry = JSON.parse(line);
+    assert.equal(entry.event, 'admin_request_failed');
+    assert.equal(entry.route, '/owner-session/qr/start');
+    assert.equal(Object.hasOwn(entry, 'message'), false, 'the raw message must never be logged');
+  }
 });

@@ -59,9 +59,9 @@ const errorText = new Map([
   ['OWNER_LOGIN_EXPIRED', 'کد QR منقضی شد؛ دوباره بسازید.'],
   ['OWNER_LOGIN_FAILED', 'ورود Owner ناموفق بود؛ تلگرام پاسخ معتبری نداد.'],
   ['OWNER_QR_FAILED', 'ساخت یا تأیید QR ناموفق بود؛ دوباره تلاش کنید.'],
-  ['MTProto_NOT_CONFIGURED', 'ورود Owner فعال نیست: در my.telegram.org یک برنامه بسازید و TELEGRAM_API_ID و TELEGRAM_API_HASH را در Vercel (Production) بگذارید، سپس دوباره استقرار دهید.'],
-  ['MTProto_API_CREDENTIALS_INVALID', 'تلگرام جفت api_id/api_hash را نپذیرفت. در my.telegram.org یک برنامه بسازید و TELEGRAM_API_ID و TELEGRAM_API_HASH را در Vercel (Production) بگذارید.'],
-  ['MTProto_API_ID_PUBLISHED', 'تلگرام این api_id عمومی را برای ورود مسدود کرده است. جفت اختصاصی خودتان را از my.telegram.org بگیرید و در Vercel تنظیم کنید.'],
+  ['MTProto_NOT_CONFIGURED', 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID/HASH را در Vercel بررسی کنید.'],
+  ['MTProto_API_CREDENTIALS_INVALID', 'تلگرام جفت api_id/api_hash را نپذیرفت؛ TELEGRAM_API_ID و TELEGRAM_API_HASH را در Vercel بررسی کنید.'],
+  ['MTProto_API_ID_PUBLISHED', 'تلگرام این api_id عمومی را برای ورود مسدود کرده است (API_ID_PUBLISHED_FLOOD). تنها راه‌حل، جفت اختصاصی از my.telegram.org و تنظیم TELEGRAM_API_ID و TELEGRAM_API_HASH در Vercel است.'],
   ['MTProto_CLIENT_UNAVAILABLE', 'کلاینت MTProto روی سرور ساخته نشد؛ نسخهٔ Node یا بستهٔ telegram را بررسی کنید.'],
   ['MTProto_CONNECT_FAILED', 'اتصال به سرورهای تلگرام برقرار نشد؛ کمی بعد دوباره تلاش کنید.'],
   ['MTProto_RPC_FAILED', 'تلگرام به درخواست ورود پاسخ نامعتبر داد؛ دوباره کد QR بسازید.'],
@@ -882,7 +882,7 @@ async function refreshOwnerSession() {
       hint.textContent = '';
       setOwnerLoginPhase('idle');
     } else if (session.loginConfigured === false) {
-      hint.textContent = 'ورود Owner فعال نیست: جفت اختصاصی api_id/api_hash را از my.telegram.org در Vercel (TELEGRAM_API_ID و TELEGRAM_API_HASH) تنظیم کنید.';
+      hint.textContent = 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID/HASH معتبر در Vercel تنظیم کنید.';
       setOwnerLoginPhase('unconfigured');
     } else if (!ownerQrPollTimer) {
       hint.textContent = 'برای ورود، کد QR را بسازید و با تلفن اصلی اسکن کنید.';

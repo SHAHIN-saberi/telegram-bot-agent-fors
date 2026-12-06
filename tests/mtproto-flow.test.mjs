@@ -16,7 +16,6 @@ import { ApplicationError } from '../src/domain/errors.mjs';
 
 const API_ID = 12_345_678;
 const API_HASH = 'a'.repeat(32);
-const OWNER_ENV = Object.freeze({ TELEGRAM_API_ID: String(API_ID), TELEGRAM_API_HASH: API_HASH });
 const OWNER_ID = '777001';
 
 function rpcError(errorMessage) {
@@ -80,12 +79,14 @@ const loginSuccess = () => ({
   authorization: { className: 'auth.Authorization', user: { id: 777001 } },
 });
 
-test('credential resolution: own pair required, env override, fail-closed on bad override', () => {
-  // Regression: a built-in Telegram Desktop pair (with a wrong hash, so Telegram
-  // answered API_ID_INVALID) used to be the default. There is no default now:
-  // borrowing an official client's pair violates Telegram's API terms.
-  assert.equal(resolveMtprotoCredentials({}), null);
-  assert.equal(resolveMtprotoCredentials({ TELEGRAM_API_ID: '', TELEGRAM_API_HASH: '' }), null);
+test('credential resolution: Telegram Desktop default, env override, fail-closed on bad override', () => {
+  const fallback = resolveMtprotoCredentials({});
+  assert.equal(fallback.source, 'desktop_default');
+  assert.equal(fallback.apiId, 2040);
+  assert.match(fallback.apiHash, /^[0-9a-f]{32}$/);
+  // Regression: the default hash was a different 32-hex string, so Telegram
+  // answered API_ID_INVALID and the QR login could never start.
+  assert.equal(fallback.apiHash, 'b18441a1ff607e10a989891a5462e627');
 
   const override = resolveMtprotoCredentials({
     TELEGRAM_API_ID: '12345678',
@@ -267,10 +268,10 @@ test('owner session service: QR start/poll persists to Vault in one transaction,
     },
   };
 
-  // The owner's own pair from the environment makes login configured.
+  // The built-in pair makes login configured without any environment variable.
   const service = createOwnerSessionService({
     repository,
-    env: OWNER_ENV,
+    env: {},
     clientFactory: async () => client,
   });
   const status = await service.status();
@@ -285,7 +286,7 @@ test('owner session service: QR start/poll persists to Vault in one transaction,
   assert.ok(txCalls.includes('connect'));
 });
 
-test('owner session service fails closed without credentials or on an invalid override', async () => {
+test('owner session service fails closed on invalid credential override', async () => {
   const repository = {
     async transaction(fn) {
       return fn({
@@ -293,23 +294,21 @@ test('owner session service fails closed without credentials or on an invalid ov
       });
     },
   };
-  for (const env of [{}, { TELEGRAM_API_ID: 'garbage', TELEGRAM_API_HASH: 'zz' }]) {
-    const service = createOwnerSessionService({
-      repository,
-      env,
-      clientFactory: async () => {
-        throw new Error('network must not be touched when unconfigured');
-      },
-    });
-    const status = await service.status();
-    assert.equal(status.loginConfigured, false);
-    await assert.rejects(
-      () => service.startQrLogin(),
-      (error) => error instanceof ApplicationError
-        && error.code === 'MTProto_NOT_CONFIGURED'
-        && error.status === 503,
-    );
-  }
+  const service = createOwnerSessionService({
+    repository,
+    env: { TELEGRAM_API_ID: 'garbage', TELEGRAM_API_HASH: 'zz' },
+    clientFactory: async () => {
+      throw new Error('network must not be touched when unconfigured');
+    },
+  });
+  const status = await service.status();
+  assert.equal(status.loginConfigured, false);
+  await assert.rejects(
+    () => service.startQrLogin(),
+    (error) => error instanceof ApplicationError
+      && error.code === 'MTProto_NOT_CONFIGURED'
+      && error.status === 503,
+  );
 });
 
 test('publisher fails closed when send-as proof, owner identity or destination is wrong', async () => {
@@ -584,7 +583,7 @@ test('createPublisherFromEnv loads the connected owner session through the Vault
   };
   const publisher = createPublisherFromEnv({
     repository,
-    env: OWNER_ENV,
+    env: {},
     clientFactory: async (input) => { seen.push(input); return client; },
   });
   const submission = {
@@ -610,7 +609,7 @@ test('createPublisherFromEnv loads the connected owner session through the Vault
   assert.deepEqual(result.messageIds, [987654]);
   assert.equal(seen.length, 1);
   assert.equal(seen[0].sessionString, 'vault-session-string');
-  assert.equal(seen[0].apiId, API_ID, 'the publisher uses the pair from the environment');
+  assert.equal(seen[0].apiId, 2040, 'the Telegram Desktop pair is the default');
 
   connected = false;
   await assert.rejects(
@@ -758,7 +757,7 @@ test('owner session service reports the repository status and revokes a connecte
     async invoke(request) { calls.push(['invoke', request.className]); return {}; },
   });
   const service = createOwnerSessionService({
-    repository, env: OWNER_ENV, clientFactory: async () => client,
+    repository, env: {}, clientFactory: async () => client,
   });
 
   const status = await service.status();
@@ -778,7 +777,7 @@ test('owner session service reports the repository status and revokes a connecte
   // A row that is not connected is only marked locally; Telegram is not called.
   const localCalls = [];
   const localService = createOwnerSessionService({
-    env: OWNER_ENV,
+    env: {},
     clientFactory: async () => { throw new Error('Telegram must not be reached'); },
     repository: {
       async transaction(fn) {
@@ -795,11 +794,10 @@ test('owner session service reports the repository status and revokes a connecte
   assert.deepEqual(localCalls, ['disconnected']);
 });
 
-test('createPublisherFromEnv needs the owner credentials and rejects invalid overrides', () => {
+test('createPublisherFromEnv uses default credentials and rejects invalid overrides', () => {
   const repository = { async transaction() { throw new Error('must not run without publisher'); } };
-  // No env at all → null: there is no built-in pair, so publish defers safely.
-  assert.equal(createPublisherFromEnv({ repository, env: {} }), null);
-  const publisher = createPublisherFromEnv({ repository, env: OWNER_ENV });
+  // No env at all → Telegram Desktop default pair is used.
+  const publisher = createPublisherFromEnv({ repository, env: {} });
   assert.equal(typeof publisher?.publish, 'function');
   // Invalid override → null (publish defers safely).
   assert.equal(createPublisherFromEnv({

@@ -395,6 +395,152 @@ test('QR owner-login routes seal state in a cookie and never expose the session'
   assert.doesNotMatch(polled.body, /unauthorized-auth-session-sentinel/);
 });
 
+test('owner-login outcomes are audited as structural facts only', async () => {
+  const secrets = createSessionSecrets();
+  const sessionHash = hashSessionToken(secrets.sessionToken);
+  const csrfHash = hashCsrfToken(secrets.csrfToken);
+  const session = {
+    adminId: '20000000-0000-4000-8000-000000000004',
+    username: 'operator',
+    role: 'superadmin',
+    active: true,
+    authLevel: 'full',
+    stepUpVerifiedAt: new Date().toISOString(),
+    mustRotateCredentials: false,
+    csrfTokenHash: csrfHash,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const audits = [];
+  const repository = {
+    async getAdminSession(receivedHash) {
+      return receivedHash.equals(sessionHash) ? session : null;
+    },
+    async transaction(fn) {
+      return fn({ async appendAudit(event) { audits.push(event); } });
+    },
+  };
+  const authService = {
+    async requireFullSession() {
+      return { sessionTokenHash: sessionHash, session };
+    },
+    async requireFreshStepUp() {
+      return true;
+    },
+  };
+  const botIntegrationService = {
+    async getStatus() {
+      return { configured: true, status: 'active', username: 'sample_bot' };
+    },
+  };
+  const qrState = {
+    phase: 'qr',
+    token: 'qr-token-value',
+    expiresAt: Date.now() + 30_000,
+    sessionString: 'unauthorized-auth-session-sentinel',
+  };
+  let pollOutcome = null;
+  const ownerSessionService = {
+    async status() {
+      return { status: 'disconnected', connected: false };
+    },
+    async startQrLogin() {
+      return { status: 'qr', state: qrState };
+    },
+    async pollQrLogin() {
+      if (pollOutcome instanceof Error) throw pollOutcome;
+      return pollOutcome;
+    },
+    async revokeAndDisconnect() {
+      return { status: 'disconnected', revoked: false };
+    },
+  };
+  const handler = createAdminHandler({
+    authService,
+    botIntegrationService,
+    repository,
+    config: { ...CONFIG, rateLimitSecret: 'r'.repeat(48) },
+    ownerSessionService,
+    env: {},
+  });
+  const headers = {
+    origin: ORIGIN,
+    cookie: `__Host-panel_session=${secrets.sessionToken}; __Host-panel_csrf=${secrets.csrfToken}`,
+    'content-type': 'application/json',
+    'x-csrf-token': secrets.csrfToken,
+  };
+  async function invoke(url, loginCookie) {
+    const result = {};
+    const req = {
+      method: 'POST',
+      url,
+      headers: loginCookie ? { ...headers, cookie: `${headers.cookie}; ${loginCookie}` } : headers,
+      body: {},
+      resume() {},
+    };
+    const res = {
+      writeHead(status, responseHeaders) { result.status = status; result.headers = responseHeaders; },
+      end(content) { result.body = content; },
+    };
+    await handler(req, res);
+    return { status: result.status, headers: result.headers, json: JSON.parse(result.body) };
+  }
+
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    const started = await invoke('/api/admin/owner-session/qr/start');
+    assert.equal(started.status, 200);
+    const loginCookie = started.headers['set-cookie'].split(';')[0];
+
+    // Telegram says this auth session cannot continue: the panel gets a code it can
+    // explain, and the audit trail records the step, the code and the Telegram name.
+    const restart = new ApplicationError('OWNER_QR_RESTART', 409);
+    restart.rpc = 'AUTH_RESTART';
+    pollOutcome = restart;
+    const failed = await invoke('/api/admin/owner-session/qr/poll', loginCookie);
+    assert.equal(failed.status, 409);
+    assert.deepEqual(failed.json, { error: 'OWNER_QR_RESTART' });
+    assert.deepEqual(audits.at(-1), {
+      actorAdminId: session.adminId,
+      action: 'owner_login.failed',
+      resourceType: 'owner_session',
+      metadata: { step: 'qr/poll', code: 'OWNER_QR_RESTART', rpc: 'AUTH_RESTART' },
+    });
+
+    // Anything that is not a Telegram error name stays out of the metadata.
+    const generic = new ApplicationError('MTProto_RPC_FAILED', 502);
+    generic.rpc = 'not a telegram error name';
+    pollOutcome = generic;
+    const genericResponse = await invoke('/api/admin/owner-session/qr/poll', loginCookie);
+    assert.equal(genericResponse.status, 502);
+    assert.equal(audits.at(-1).metadata.rpc, null);
+
+    // A missing cookie is audited too, and the service is never called.
+    pollOutcome = new Error('must not run');
+    const expired = await invoke('/api/admin/owner-session/qr/poll');
+    assert.equal(expired.status, 409);
+    assert.deepEqual(expired.json, { error: 'OWNER_LOGIN_EXPIRED' });
+    assert.deepEqual(audits.at(-1).metadata, { step: 'qr/poll', code: 'OWNER_LOGIN_EXPIRED', rpc: null });
+
+    pollOutcome = { status: 'connected', ownerUserId: '777001' };
+    const connected = await invoke('/api/admin/owner-session/qr/poll', loginCookie);
+    assert.equal(connected.status, 200);
+    assert.deepEqual(audits.at(-1), {
+      actorAdminId: session.adminId,
+      action: 'owner_login.connected',
+      resourceType: 'owner_session',
+      metadata: { step: 'qr/poll', ownerUserId: '777001' },
+    });
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(
+    JSON.stringify(audits).includes('unauthorized-auth-session-sentinel'),
+    false,
+    'the auth session must never reach the audit trail',
+  );
+});
+
 test('GET /api/admin/destinations uses the repository destination-bindings query', async () => {
   const secrets = createSessionSecrets();
   const sessionHash = hashSessionToken(secrets.sessionToken);

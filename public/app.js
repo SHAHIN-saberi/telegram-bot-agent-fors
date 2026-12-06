@@ -57,6 +57,7 @@ const errorText = new Map([
   ['INVALID_DESTINATION_SELECTION', 'این چت برای این نقش و محیط مجاز نیست.'],
   ['OWNER_LOGIN_UNAVAILABLE', 'ورود Owner در دسترس نیست؛ رمز رمزنگاری پنل تنظیم نشده است.'],
   ['OWNER_LOGIN_EXPIRED', 'کد QR منقضی شد؛ دوباره بسازید.'],
+  ['OWNER_QR_RESTART', 'نشست ورود منقضی یا نامعتبر شد؛ دوباره «نمایش کد QR ورود» را بزنید.'],
   ['OWNER_LOGIN_FAILED', 'ورود Owner ناموفق بود؛ تلگرام پاسخ معتبری نداد.'],
   ['OWNER_QR_FAILED', 'ساخت یا تأیید QR ناموفق بود؛ دوباره تلاش کنید.'],
   ['MTProto_NOT_CONFIGURED', 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID/HASH را در Vercel بررسی کنید.'],
@@ -944,20 +945,60 @@ document.getElementById('telegram-admin-form').addEventListener('submit', async 
 });
 
 let ownerQrPollTimer = null;
+let ownerQrPollInFlight = false;
+let ownerQrPollFailures = 0;
+let ownerQrPollEpoch = 0;
+// Telegram's login token lives about 30 s and every poll opens a fresh connection;
+// 10 s keeps the QR scannable while cutting the load 4x (GramJS itself waits 30 s
+// between exports). A failed check is retried instead of ending the login.
+const OWNER_QR_POLL_MS = 10_000;
+const OWNER_QR_MAX_FAILURES = 3;
+const OWNER_QR_HINT = 'با تلفن اصلیِ تلگرام، این کد را با دوربین اسکن کنید تا نشست ساخته شود. کد هر چند ثانیه تازه می‌شود؛ صفحه را باز نگه دارید.';
 
-function stopOwnerQrPoll() {
+function clearOwnerQrPollTimer() {
   if (ownerQrPollTimer) {
-    clearInterval(ownerQrPollTimer);
+    clearTimeout(ownerQrPollTimer);
     ownerQrPollTimer = null;
   }
 }
 
+// Ends the polling for good. The epoch makes an answer that is still in flight
+// harmless: it can no longer schedule the next poll or touch the panel.
+function stopOwnerQrPoll() {
+  ownerQrPollEpoch += 1;
+  clearOwnerQrPollTimer();
+  ownerQrPollInFlight = false;
+  ownerQrPollFailures = 0;
+}
+
+function scheduleOwnerQrPoll(delayMs = OWNER_QR_POLL_MS) {
+  clearOwnerQrPollTimer();
+  ownerQrPollTimer = setTimeout(() => { void pollOwnerQr(); }, delayMs);
+}
+
+function setOwnerQrHint(text) {
+  document.getElementById('owner-qr-hint').textContent = text || OWNER_QR_HINT;
+}
+
+function describeOwnerQrFailure(error) {
+  const code = typeof error?.code === 'string' ? error.code : 'UNKNOWN';
+  return `${describeError(error)} (${code})`;
+}
+
 async function pollOwnerQr() {
+  // One export at a time: two overlapping polls on one auth session make Telegram
+  // reject the key (AUTH_KEY_DUPLICATED) and kill the login.
+  if (ownerQrPollInFlight) return;
+  const epoch = ownerQrPollEpoch;
+  const stale = () => epoch !== ownerQrPollEpoch;
+  ownerQrPollInFlight = true;
   try {
     const result = await api('/api/admin/owner-session/qr/poll', {
       method: 'POST', body: {}, autoStepUp: false,
     });
+    if (stale()) return;
     const login = result.login ?? {};
+    ownerQrPollFailures = 0;
     if (login.status === 'connected') {
       stopOwnerQrPoll();
       showToast(`نشست Owner وصل شد (شناسه ${login.ownerUserId}).`);
@@ -967,16 +1008,50 @@ async function pollOwnerQr() {
     }
     if (login.status === 'waiting') {
       if (login.qrDataUrl) document.getElementById('owner-qr-image').src = login.qrDataUrl;
+      setOwnerQrHint('');
+      scheduleOwnerQrPoll();
       return;
     }
     stopOwnerQrPoll();
+    setOwnerLoginPhase('idle');
+    showToast('پاسخ نامعتبر از سرور دریافت شد.', true);
+    await refreshOwnerSession().catch(() => {});
   } catch (error) {
+    if (stale()) return;
+    const code = typeof error?.code === 'string' ? error.code : 'UNKNOWN';
+    const flood = /^FLOOD_WAIT_(\d+)$/.exec(code);
+    if (flood) {
+      // Telegram asked for a pause; the QR and the login state stay alive.
+      const waitMs = Math.min(Number(flood[1]), 60) * 1000;
+      setOwnerQrHint(`تلگرام درخواست‌ها را موقتاً محدود کرده است؛ ${Math.round(waitMs / 1000)} ثانیه صبر کنید…`);
+      scheduleOwnerQrPoll(waitMs);
+      return;
+    }
+    // These end the login for good: the Passkey window is over, the sealed state
+    // is gone, or Telegram says this auth session can no longer continue.
+    if (code === 'STEP_UP_REQUIRED' || code === 'OWNER_LOGIN_EXPIRED' || code === 'OWNER_QR_RESTART') {
+      stopOwnerQrPoll();
+      setOwnerLoginPhase('idle');
+      showToast(code === 'STEP_UP_REQUIRED'
+        ? 'مهلت تأیید Passkey تمام شد؛ دوباره «نمایش کد QR ورود» را بزنید.'
+        : describeOwnerQrFailure(error), true);
+      await refreshOwnerSession().catch(() => {});
+      return;
+    }
+    // Anything else is treated as transient: the phone may be scanning right now,
+    // so one failed check only costs another poll. The code stays on screen.
+    ownerQrPollFailures += 1;
+    if (ownerQrPollFailures < OWNER_QR_MAX_FAILURES) {
+      setOwnerQrHint(`بررسی وضعیت کد QR موقتاً خطا داد: ${describeOwnerQrFailure(error)} — تلاش ${ownerQrPollFailures} از ${OWNER_QR_MAX_FAILURES - 1}؛ اگر کد منقضی شد، صبر کنید تا کد تازه بیاید.`);
+      scheduleOwnerQrPoll();
+      return;
+    }
     stopOwnerQrPoll();
     setOwnerLoginPhase('idle');
-    showToast(error?.code === 'STEP_UP_REQUIRED'
-      ? 'مهلت تأیید Passkey تمام شد؛ دوباره «نمایش کد QR ورود» را بزنید.'
-      : describeError(error), true);
+    showToast(describeOwnerQrFailure(error), true);
     await refreshOwnerSession().catch(() => {});
+  } finally {
+    if (!stale()) ownerQrPollInFlight = false;
   }
 }
 
@@ -997,10 +1072,8 @@ document.getElementById('owner-login-form').addEventListener('submit', async (ev
     setOwnerLoginPhase('qr');
     document.getElementById('owner-control-hint').textContent = '';
     stopOwnerQrPoll();
-    // Telegram's login token lives about 30 s and every poll opens a fresh
-    // connection; 10 s keeps the QR scannable while cutting the load 4x
-    // (GramJS itself waits 30 s between exports).
-    ownerQrPollTimer = setInterval(() => { void pollOwnerQr(); }, 10_000);
+    setOwnerQrHint('');
+    scheduleOwnerQrPoll();
     showToast('کد QR ساخته شد؛ با تلفن اصلی اسکن کنید.');
   } catch (error) {
     showToast(describeError(error), true);

@@ -71,6 +71,25 @@ function logSafeFailure(event, phase, error) {
   }
 }
 
+// Telegram error names that mean "this login session cannot continue; mint a new
+// QR". AUTH_RESTART is the documented one for auth.exportLoginToken. The auth-key
+// names show up when the same key was used from two places at once (two overlapping
+// polls) or was dropped: every later export on that session fails the same way, so
+// retrying is pointless and the panel must start over.
+const RESTART_RPC_ERRORS = new Set([
+  'AUTH_RESTART',
+  'AUTH_KEY_DUPLICATED',
+  'AUTH_KEY_UNREGISTERED',
+  'SESSION_REVOKED',
+  'SESSION_EXPIRED',
+]);
+
+/** Keep the Telegram error name on the mapped error for the audit trail. */
+function withRpc(mapped, message) {
+  if (message && /^[A-Z0-9_]{1,64}$/.test(message)) mapped.rpc = message;
+  return mapped;
+}
+
 /**
  * Map a failure to a code that identifies the phase. The previous single
  * OWNER_QR_FAILED bucket made a socket failure, a missing client module and an
@@ -81,20 +100,23 @@ function mapPhaseError(error, phase) {
   const message = rpcErrorMessage(error);
   if (message) {
     const flood = /^FLOOD_WAIT_(\d+)$/.exec(message);
-    if (flood) return authError(`FLOOD_WAIT_${flood[1]}`, 429);
+    if (flood) return withRpc(authError(`FLOOD_WAIT_${flood[1]}`, 429), message);
     if (['API_ID_INVALID', 'API_HASH_INVALID'].includes(message)) {
-      return authError('MTProto_API_CREDENTIALS_INVALID', 503);
+      return withRpc(authError('MTProto_API_CREDENTIALS_INVALID', 503), message);
     }
     // "This API id was published somewhere, you can't use it now": Telegram refused
     // the public default, and only an unpublished pair can replace it.
     if (message === 'API_ID_PUBLISHED_FLOOD') {
-      return authError('MTProto_API_ID_PUBLISHED', 503);
+      return withRpc(authError('MTProto_API_ID_PUBLISHED', 503), message);
+    }
+    if (RESTART_RPC_ERRORS.has(message)) {
+      return withRpc(authError('OWNER_QR_RESTART', 409), message);
     }
   }
-  if (phase === 'client') return authError('MTProto_CLIENT_UNAVAILABLE', 503);
-  if (phase === 'connect') return authError('MTProto_CONNECT_FAILED', 502);
-  if (phase === 'invoke') return authError('MTProto_RPC_FAILED', 502);
-  return authError('OWNER_QR_FAILED', 502);
+  if (phase === 'client') return withRpc(authError('MTProto_CLIENT_UNAVAILABLE', 503), message);
+  if (phase === 'connect') return withRpc(authError('MTProto_CONNECT_FAILED', 502), message);
+  if (phase === 'invoke') return withRpc(authError('MTProto_RPC_FAILED', 502), message);
+  return withRpc(authError('OWNER_QR_FAILED', 502), message);
 }
 
 function defaultClientFactory(credentials) {

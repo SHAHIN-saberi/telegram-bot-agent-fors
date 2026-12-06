@@ -126,6 +126,34 @@ async function ownerLoginStep(step) {
   }
 }
 
+/**
+ * Owner-login outcomes go to the audit trail as structural facts only (step, code,
+ * Telegram error name). Function logs are not always readable from outside, and a
+ * failed QR poll used to be invisible until someone opened DevTools. The write must
+ * never change the outcome of the login step.
+ */
+async function recordOwnerLoginEvent(repository, session, action, metadata) {
+  try {
+    await repository.transaction((tx) => tx.appendAudit({
+      actorAdminId: session?.adminId ?? null,
+      action,
+      resourceType: 'owner_session',
+      metadata,
+    }));
+  } catch {
+    // Diagnostics only.
+  }
+}
+
+function ownerLoginFailureMetadata(step, error) {
+  return {
+    step,
+    code: typeof error?.code === 'string' ? error.code.slice(0, 80) : null,
+    rpc: typeof error?.rpc === 'string' && /^[A-Z0-9_]{1,64}$/.test(error.rpc)
+      ? error.rpc : null,
+  };
+}
+
 function parseLimit(value, fallback = 50) {
   const parsed = Number.parseInt(value ?? '', 10);
   if (!Number.isSafeInteger(parsed)) return fallback;
@@ -352,18 +380,35 @@ export function createAdminHandler({
       const service = ownerService();
       const clearLoginCookie = ownerLoginCookieHeader(config, '', 0);
       const loginCookieMaxAge = Math.floor((loginStateCodec?.ttlMs ?? 600_000) / 1000);
+      const ownerStep = async (stepName, step) => {
+        try {
+          return await ownerLoginStep(step);
+        } catch (error) {
+          await recordOwnerLoginEvent(
+            repository, full.session, 'owner_login.failed', ownerLoginFailureMetadata(stepName, error),
+          );
+          throw error;
+        }
+      };
+      const ownerConnected = (stepName, result) => recordOwnerLoginEvent(
+        repository, full.session, 'owner_login.connected', {
+          step: stepName,
+          ownerUserId: result.ownerUserId ?? null,
+        },
+      );
       if (route === '/owner-session/qr/start') {
         if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
-        const result = await ownerLoginStep(() => service.startQrLogin());
+        const result = await ownerStep('qr/start', () => service.startQrLogin());
         if (result.status === 'connected') {
+          await ownerConnected('qr/start', result);
           send(res, 200, {
             ok: true,
             login: { status: 'connected', ownerUserId: result.ownerUserId ?? null },
           }, { 'set-cookie': clearLoginCookie });
           return;
         }
-        const image = await ownerLoginStep(() => qrDataUrl(result.state.token));
-        const sealed = await ownerLoginStep(() => loginStateCodec.encode(result.state));
+        const image = await ownerStep('qr/start:image', () => qrDataUrl(result.state.token));
+        const sealed = await ownerStep('qr/start:state', () => loginStateCodec.encode(result.state));
         send(res, 200, {
           ok: true,
           login: { status: 'qr', qrDataUrl: image, expiresAt: result.state.expiresAt },
@@ -375,9 +420,16 @@ export function createAdminHandler({
       if (route === '/owner-session/qr/poll') {
         if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
         const state = loginStateCodec.decode(readCookieValue(req, OWNER_LOGIN_COOKIE));
-        if (!state) throw new ApplicationError('OWNER_LOGIN_EXPIRED', 409);
-        const result = await ownerLoginStep(() => service.pollQrLogin(state));
+        if (!state) {
+          const expired = new ApplicationError('OWNER_LOGIN_EXPIRED', 409);
+          await recordOwnerLoginEvent(
+            repository, full.session, 'owner_login.failed', ownerLoginFailureMetadata('qr/poll', expired),
+          );
+          throw expired;
+        }
+        const result = await ownerStep('qr/poll', () => service.pollQrLogin(state));
         if (result.status === 'connected') {
+          await ownerConnected('qr/poll', result);
           send(res, 200, {
             ok: true,
             login: { status: 'connected', ownerUserId: result.ownerUserId ?? null },
@@ -386,8 +438,8 @@ export function createAdminHandler({
         }
         // Waiting: refresh the sealed cookie (the token may have rotated).
         const image = result.tokenRotated
-          ? await ownerLoginStep(() => qrDataUrl(result.state.token)) : null;
-        const sealed = await ownerLoginStep(() => loginStateCodec.encode(result.state));
+          ? await ownerStep('qr/poll:image', () => qrDataUrl(result.state.token)) : null;
+        const sealed = await ownerStep('qr/poll:state', () => loginStateCodec.encode(result.state));
         send(res, 200, {
           ok: true,
           login: {

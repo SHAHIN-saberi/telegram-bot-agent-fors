@@ -709,6 +709,21 @@ test('QR login separates client, connect and RPC failures and falls back from WS
       (error) => error.code === 'MTProto_API_ID_PUBLISHED' && error.status === 503,
     );
 
+    // (5c) Telegram says this auth session cannot continue. Retrying is pointless,
+    // so the panel must start a new QR instead of polling a dead session.
+    for (const rpc of ['AUTH_RESTART', 'AUTH_KEY_DUPLICATED', 'AUTH_KEY_UNREGISTERED']) {
+      await assert.rejects(
+        () => requestQrLogin({
+          apiId: API_ID,
+          apiHash: API_HASH,
+          clientFactory: async () => createFakeClient({
+            async invoke() { throw rpcError(rpc); },
+          }),
+        }),
+        (error) => error.code === 'OWNER_QR_RESTART' && error.status === 409 && error.rpc === rpc,
+      );
+    }
+
     // (6) An unexpected result class is still the generic QR failure.
     await assert.rejects(
       () => requestQrLogin({

@@ -124,7 +124,42 @@ function getCsrfToken() {
   return readCookie('__Host-panel_csrf') ?? readCookie('panel_csrf');
 }
 
-async function api(path, { method = 'GET', body, headers = {}, csrf = true } = {}) {
+async function readJson(response) {
+  try {
+    return await response.json();
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Every admin POST/DELETE needs a recent Passkey confirmation on the server. Handlers
+ * ask for it up front; when the server still answers STEP_UP_REQUIRED (an old tab,
+ * another tab, clock drift) the ceremony runs once and the request is retried.
+ * Background polling passes autoStepUp: false because it has no user gesture.
+ */
+async function api(path, options = {}) {
+  let result = await requestOnce(path, options);
+  if (result.status === 403 && result.payload.error === 'STEP_UP_REQUIRED'
+      && options.method !== 'GET' && options.autoStepUp !== false
+      && options.stepUpRetried !== true && path.startsWith('/api/admin/')) {
+    showToast('برای ادامه، Passkey را دوباره تأیید کنید.');
+    await performStepUp();
+    result = await requestOnce(path, { ...options, stepUpRetried: true });
+  }
+  if (!result.ok) {
+    // A platform timeout or gateway page carries no JSON body; say so instead of
+    // reporting every one of them as an internal error.
+    const code = typeof result.payload.error === 'string' ? result.payload.error
+      : result.status === 504 ? 'UPSTREAM_TIMEOUT'
+        : (result.status === 502 || result.status === 503) ? 'PLATFORM_UNAVAILABLE'
+          : 'INTERNAL_ERROR';
+    throw Object.assign(new Error(code), { code, status: result.status });
+  }
+  return result.payload;
+}
+
+async function requestOnce(path, { method = 'GET', body, headers = {}, csrf = true } = {}) {
   const requestHeaders = { accept: 'application/json', ...headers };
   const options = {
     method,
@@ -149,22 +184,7 @@ async function api(path, { method = 'GET', body, headers = {}, csrf = true } = {
   } catch {
     throw Object.assign(new Error('NETWORK_UNAVAILABLE'), { code: 'NETWORK_UNAVAILABLE' });
   }
-  let payload = {};
-  try {
-    payload = await response.json();
-  } catch {
-    payload = {};
-  }
-  if (!response.ok) {
-    // A platform timeout or gateway page carries no JSON body; say so instead of
-    // reporting every one of them as an internal error.
-    const code = typeof payload.error === 'string' ? payload.error
-      : response.status === 504 ? 'UPSTREAM_TIMEOUT'
-        : (response.status === 502 || response.status === 503) ? 'PLATFORM_UNAVAILABLE'
-          : 'INTERNAL_ERROR';
-    throw Object.assign(new Error(code), { code, status: response.status });
-  }
-  return payload;
+  return { ok: response.ok, status: response.status, payload: await readJson(response) };
 }
 
 function setAuthView(name) {
@@ -579,6 +599,7 @@ document.getElementById('drain-queue').addEventListener('click', async (event) =
   const button = event.currentTarget;
   setBusy(button, true, 'در حال تخلیه…');
   try {
+    await ensureFreshStepUp();
     const result = await api('/api/admin/drain', { method: 'POST', body: {} });
     const claimed = Number(result.claimed ?? result.processed ?? 0);
     showToast(claimed > 0
@@ -932,7 +953,9 @@ function stopOwnerQrPoll() {
 
 async function pollOwnerQr() {
   try {
-    const result = await api('/api/admin/owner-session/qr/poll', { method: 'POST', body: {} });
+    const result = await api('/api/admin/owner-session/qr/poll', {
+      method: 'POST', body: {}, autoStepUp: false,
+    });
     const login = result.login ?? {};
     if (login.status === 'connected') {
       stopOwnerQrPoll();
@@ -949,7 +972,9 @@ async function pollOwnerQr() {
   } catch (error) {
     stopOwnerQrPoll();
     setOwnerLoginPhase('idle');
-    showToast(describeError(error), true);
+    showToast(error?.code === 'STEP_UP_REQUIRED'
+      ? 'مهلت تأیید Passkey تمام شد؛ دوباره «نمایش کد QR ورود» را بزنید.'
+      : describeError(error), true);
     await refreshOwnerSession().catch(() => {});
   }
 }
@@ -959,6 +984,7 @@ document.getElementById('owner-login-form').addEventListener('submit', async (ev
   const button = document.getElementById('owner-start-login');
   setBusy(button, true, 'در حال ساخت کد…');
   try {
+    await ensureFreshStepUp();
     const result = await api('/api/admin/owner-session/qr/start', { method: 'POST', body: {} });
     const login = result.login ?? {};
     if (login.status === 'connected') {

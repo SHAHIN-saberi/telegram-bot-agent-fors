@@ -58,6 +58,7 @@ const errorText = new Map([
   ['OWNER_LOGIN_UNAVAILABLE', 'ورود Owner در دسترس نیست؛ رمز رمزنگاری پنل تنظیم نشده است.'],
   ['OWNER_LOGIN_EXPIRED', 'کد QR منقضی شد؛ دوباره بسازید.'],
   ['OWNER_QR_RESTART', 'نشست ورود منقضی یا نامعتبر شد؛ دوباره «نمایش کد QR ورود» را بزنید.'],
+  ['OWNER_PASSWORD_INVALID', 'رمز دو مرحله‌ای تلگرام نادرست بود. دوباره وارد کنید.'],
   ['OWNER_LOGIN_FAILED', 'ورود Owner ناموفق بود؛ تلگرام پاسخ معتبری نداد.'],
   ['OWNER_QR_FAILED', 'ساخت یا تأیید QR ناموفق بود؛ دوباره تلاش کنید.'],
   ['MTProto_NOT_CONFIGURED', 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID/HASH را در Vercel بررسی کنید.'],
@@ -361,6 +362,10 @@ function webauthnUnavailable() {
 
 function describeError(error) {
   if (error?.code === 'NETWORK_UNAVAILABLE') return 'ارتباط با سرور برقرار نشد. وضعیت اتصال را بررسی کنید.';
+  const floodWait = typeof error?.code === 'string' ? /^FLOOD_WAIT_(\d+)$/.exec(error.code) : null;
+  if (floodWait) {
+    return `تلگرام درخواست‌ها را موقتاً محدود کرده است؛ ${Math.min(Number(floodWait[1]), 60)} ثانیه صبر کنید و دوباره تلاش کنید.`;
+  }
   if (error?.code === 'WEBAUTHN_CANCELLED' || error?.name === 'NotAllowedError') return 'عملیات Passkey لغو شد یا در زمان مجاز تکمیل نشد.';
   if (error?.name === 'NotSupportedError') return 'این دستگاه یا مرورگر روش Passkey درخواستی را پشتیبانی نمی‌کند.';
   if (error?.name === 'InvalidStateError') return 'این Passkey قبلاً روی همین حساب ثبت شده است.';
@@ -859,10 +864,31 @@ async function refreshTelegramAdmins() {
   }
 }
 
+let ownerLoginPhase = 'idle';
+
 function setOwnerLoginPhase(phase) {
+  ownerLoginPhase = phase;
   document.getElementById('owner-qr').hidden = phase !== 'qr';
-  document.getElementById('owner-login-form').hidden = phase === 'qr' || phase === 'unconfigured';
-  document.getElementById('owner-cancel-login').hidden = phase !== 'qr';
+  document.getElementById('owner-password-form').hidden = phase !== 'password';
+  document.getElementById('owner-login-form').hidden = phase === 'qr' || phase === 'password' || phase === 'unconfigured';
+  document.getElementById('owner-cancel-login').hidden = phase !== 'qr' && phase !== 'password';
+  // The cloud password never stays in the page once the step is over.
+  if (phase !== 'password') document.getElementById('owner-password-input').value = '';
+}
+
+/**
+ * Telegram accepted the scan but will not hand over the authorization until the
+ * account's cloud password is checked (two-step verification). Polling stops here:
+ * the login is finished by one password submission on the same auth session.
+ */
+function askOwnerPassword(hint) {
+  stopOwnerQrPoll();
+  setOwnerLoginPhase('password');
+  document.getElementById('owner-password-hint').textContent = hint
+    ? `تلگرام اسکن را پذیرفت و برای این حساب رمز دو مرحله‌ای می‌خواهد. راهنمای رمز شما: «${hint}»`
+    : 'تلگرام اسکن را پذیرفت و برای این حساب رمز دو مرحله‌ای می‌خواهد. رمز دو مرحله‌ای تلگرام را وارد کنید؛ این رمز ذخیره نمی‌شود و فقط برای همین یک درخواست به کار می‌رود.';
+  document.getElementById('owner-control-hint').textContent = '';
+  document.getElementById('owner-password-input').focus();
 }
 
 async function refreshOwnerSession() {
@@ -885,7 +911,7 @@ async function refreshOwnerSession() {
     } else if (session.loginConfigured === false) {
       hint.textContent = 'MTProto پیکربندی نشده است؛ TELEGRAM_API_ID/HASH معتبر در Vercel تنظیم کنید.';
       setOwnerLoginPhase('unconfigured');
-    } else if (!ownerQrPollTimer) {
+    } else if (!ownerQrPollTimer && ownerLoginPhase !== 'password') {
       hint.textContent = 'برای ورود، کد QR را بسازید و با تلفن اصلی اسکن کنید.';
       setOwnerLoginPhase('idle');
     }
@@ -999,6 +1025,11 @@ async function pollOwnerQr() {
     if (stale()) return;
     const login = result.login ?? {};
     ownerQrPollFailures = 0;
+    if (login.status === 'password_required') {
+      // The scan was accepted; the account has two-step verification.
+      askOwnerPassword(typeof login.hint === 'string' ? login.hint : null);
+      return;
+    }
     if (login.status === 'connected') {
       stopOwnerQrPoll();
       showToast(`نشست Owner وصل شد (شناسه ${login.ownerUserId}).`);
@@ -1084,6 +1115,7 @@ document.getElementById('owner-login-form').addEventListener('submit', async (ev
 
 document.getElementById('owner-cancel-login').addEventListener('click', async () => {
   stopOwnerQrPoll();
+  setOwnerLoginPhase('idle');
   try {
     await api('/api/admin/owner-session/cancel', { method: 'POST', body: {} });
     showToast('ورود Owner لغو شد.');
@@ -1091,6 +1123,42 @@ document.getElementById('owner-cancel-login').addEventListener('click', async ()
     showToast(describeError(error), true);
   }
   await refreshOwnerSession();
+});
+
+document.getElementById('owner-password-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const input = document.getElementById('owner-password-input');
+  const password = input.value;
+  if (!password) return;
+  const button = document.getElementById('owner-password-submit');
+  setBusy(button, true, 'در حال بررسی…');
+  try {
+    await ensureFreshStepUp();
+    const result = await api('/api/admin/owner-session/qr/password', {
+      method: 'POST', body: { password },
+    });
+    const login = result.login ?? {};
+    setOwnerLoginPhase('idle');
+    document.getElementById('owner-control-hint').textContent = '';
+    showToast(`نشست Owner وصل شد (شناسه ${login.ownerUserId}).`);
+    await refreshOwnerSession();
+  } catch (error) {
+    const code = typeof error?.code === 'string' ? error.code : 'UNKNOWN';
+    if (code === 'OWNER_LOGIN_EXPIRED' || code === 'OWNER_QR_RESTART') {
+      // The pending login is gone; only a new QR can continue.
+      setOwnerLoginPhase('idle');
+      document.getElementById('owner-control-hint').textContent = describeError(error);
+      showToast(describeError(error), true);
+      return;
+    }
+    // A wrong password or a flood wait keeps the form: the owner can try again.
+    showToast(describeError(error), true);
+    input.focus();
+  } finally {
+    // The password never stays in the page, not even after a failed attempt.
+    input.value = '';
+    setBusy(button, false, 'تأیید و تکمیل ورود');
+  }
 });
 
 document.getElementById('owner-disconnect').addEventListener('click', async (event) => {

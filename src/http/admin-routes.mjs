@@ -43,6 +43,7 @@ const POST_ROUTES = new Set([
   '/telegram-admins',
   '/owner-session/qr/start',
   '/owner-session/qr/poll',
+  '/owner-session/qr/password',
   '/owner-session/cancel',
   '/owner-session/disconnect',
   '/webhook/enable',
@@ -445,6 +446,28 @@ export function createAdminHandler({
           }, { 'set-cookie': clearLoginCookie });
           return;
         }
+        if (result.status === 'password_required') {
+          // The scan was accepted and the account has two-step verification: Telegram
+          // will not hand over the authorization until the cloud password is checked
+          // on this auth session. The sealed state now carries that session (the home
+          // DC one after a migration); the password itself is never part of it.
+          await recordOwnerLoginEvent(repository, full.session, 'owner_login.password_required', {
+            step: 'qr/poll',
+            migratedToDc: Number.isSafeInteger(result.migratedToDc) ? result.migratedToDc : null,
+          });
+          const sealed = await ownerStep('qr/poll:state', () => loginStateCodec.encode(result.state));
+          send(res, 200, {
+            ok: true,
+            login: {
+              status: 'password_required',
+              hint: typeof result.hint === 'string' ? result.hint : null,
+              expiresAt: result.state.expiresAt,
+            },
+          }, {
+            'set-cookie': ownerLoginCookieHeader(config, sealed, loginCookieMaxAge),
+          });
+          return;
+        }
         // Waiting: refresh the sealed cookie (the token may have rotated).
         const image = result.tokenRotated
           ? await ownerStep('qr/poll:image', () => qrDataUrl(result.state.token)) : null;
@@ -459,6 +482,28 @@ export function createAdminHandler({
         }, {
           'set-cookie': ownerLoginCookieHeader(config, sealed, loginCookieMaxAge),
         });
+        return;
+      }
+      if (route === '/owner-session/qr/password') {
+        if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
+        const state = loginStateCodec.decode(readCookieValue(req, OWNER_LOGIN_COOKIE));
+        if (!state) {
+          const expired = new ApplicationError('OWNER_LOGIN_EXPIRED', 409);
+          await recordOwnerLoginEvent(
+            repository, full.session, 'owner_login.failed', ownerLoginFailureMetadata('qr/password', expired),
+          );
+          throw expired;
+        }
+        // The password is read from the body, used once for the SRP proof and dropped.
+        // It is never written to the audit trail, a log line or the sealed cookie.
+        const body = await readJsonBody(req);
+        const password = typeof body.password === 'string' && body.password.length <= 256 ? body.password : '';
+        const result = await ownerStep('qr/password', () => service.completeQrLoginWithPassword(state, password));
+        await ownerConnected('qr/password', result);
+        send(res, 200, {
+          ok: true,
+          login: { status: 'connected', ownerUserId: result.ownerUserId ?? null },
+        }, { 'set-cookie': clearLoginCookie });
         return;
       }
       if (route === '/owner-session/cancel') {

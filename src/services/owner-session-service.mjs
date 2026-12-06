@@ -1,5 +1,6 @@
 import { ApplicationError } from '../domain/errors.mjs';
 import {
+  completeQrLoginWithPassword,
   pollQrLogin,
   requestQrLogin,
   resolveMtprotoCredentials,
@@ -7,14 +8,18 @@ import {
 } from '../integrations/mtproto-session.mjs';
 
 // In-process, serverless-safe Owner MTProto login service using QR scanning
-// (account session method): the phone that is already logged in scans the code,
-// so no SMS/2FA round trip happens here. Login progress lives in an encrypted
-// HTTP cookie owned by the route layer; the authorized session string is
-// written straight into the Vault and never returned to any caller.
+// (account session method): the phone that is already logged in scans the code, so
+// no SMS code is involved. An account with two-step verification is not finished by
+// the scan alone — Telegram answers it with SESSION_PASSWORD_NEEDED and the cloud
+// password is then checked on the same auth session. Login progress lives in an
+// encrypted HTTP cookie owned by the route layer; the authorized session string is
+// written straight into the Vault and never returned to any caller, and the password
+// is never stored anywhere.
 export function createOwnerSessionService({
   repository,
   env = process.env,
   clientFactory,
+  srpCheck,
   now = () => new Date(),
 } = {}) {
   if (!repository || typeof repository.transaction !== 'function') {
@@ -67,6 +72,10 @@ export function createOwnerSessionService({
         sessionString: '',
         clientFactory: factory(),
       });
+      if (outcome.status === 'password_required') {
+        // No QR was ever shown, so there is nothing to continue: start over.
+        throw new ApplicationError('OWNER_QR_RESTART', 409);
+      }
       if (outcome.status !== 'qr') {
         // Extremely rare: the export returned an authorization immediately.
         await persistConnected({
@@ -113,6 +122,22 @@ export function createOwnerSessionService({
           migratedToDc: outcome.migratedToDc ?? null,
         });
       }
+      if (outcome.status === 'password_required') {
+        // The scan was accepted and the account has two-step verification. The login
+        // is finished with the cloud password on this auth session, which after a DC
+        // migration is the one created on the account's home DC.
+        return Object.freeze({
+          status: 'password_required',
+          hint: outcome.hint ?? null,
+          migratedToDc: outcome.migratedToDc ?? null,
+          state: Object.freeze({
+            phase: 'qr',
+            token: state.token,
+            expiresAt: state.expiresAt,
+            sessionString: outcome.sessionString,
+          }),
+        });
+      }
       return Object.freeze({
         status: 'waiting',
         state: Object.freeze({
@@ -122,6 +147,32 @@ export function createOwnerSessionService({
           sessionString: outcome.sessionString,
         }),
         tokenRotated: outcome.token !== state.token,
+      });
+    },
+
+    // Step 3 (only for an account with two-step verification): Telegram answered the
+    // scanned QR with SESSION_PASSWORD_NEEDED. The password is used once for the SRP
+    // proof on the same auth session and is never stored, logged or returned.
+    async completeQrLoginWithPassword(state, password) {
+      if (!state || typeof state.sessionString !== 'string' || state.sessionString.length < 1) {
+        throw new ApplicationError('OWNER_LOGIN_EXPIRED', 409);
+      }
+      const outcome = await completeQrLoginWithPassword({
+        apiId: credentials?.apiId,
+        apiHash: credentials?.apiHash,
+        sessionString: state.sessionString,
+        password,
+        clientFactory: factory(),
+        srpCheck: srpCheck ?? undefined,
+      });
+      await persistConnected({
+        ownerUserId: outcome.ownerUserId,
+        sessionString: outcome.sessionString,
+      });
+      return Object.freeze({
+        status: 'connected',
+        ownerUserId: outcome.ownerUserId,
+        migratedToDc: outcome.migratedToDc ?? null,
       });
     },
 

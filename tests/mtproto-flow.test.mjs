@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  completeQrLoginWithPassword,
   pollQrLogin,
   mtprotoUserId,
   qrLoginUrl,
@@ -322,6 +323,180 @@ test('a connect failure records its port and cause for the audit trail', async (
   }
 });
 
+test('a scanned QR on a 2FA account asks for the cloud password, and the password step finishes it', async () => {
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    // Telegram accepts the scan but will not hand over the authorization until the
+    // cloud password is checked on the same auth session (GramJS' own QR login
+    // catches the same error and falls back to its password step).
+    const calls = [];
+    const pending = createFakeClient({
+      session: { save: () => 'password-pending-session', setDC() {} },
+      async invoke(request) {
+        calls.push(request.className);
+        if (request.className === 'auth.ExportLoginToken') throw rpcError('SESSION_PASSWORD_NEEDED');
+        if (request.className === 'account.GetPassword') {
+          return { className: 'account.Password', hint: 'the hint', srpId: 7 };
+        }
+        throw new Error(`unexpected ${request.className}`);
+      },
+    });
+    const required = await pollQrLogin({
+      apiId: API_ID, apiHash: API_HASH, sessionString: 'export-dc-session',
+      clientFactory: async () => pending,
+    });
+    // A normal outcome the panel can act on, not an error it has to guess at.
+    assert.equal(required.status, 'password_required');
+    assert.equal(required.sessionString, 'password-pending-session');
+    assert.equal(required.hint, 'the hint');
+    assert.equal(required.migratedToDc, null);
+    assert.deepEqual(calls, ['auth.ExportLoginToken', 'account.GetPassword']);
+    assert.equal(pending.disconnected, true);
+
+    // The password step: account.getPassword → SRP proof → auth.checkPassword.
+    const passwordCalls = [];
+    const srpInputs = [];
+    const finishing = createFakeClient({
+      session: { save: () => 'authorized-session', setDC() {} },
+      async invoke(request) {
+        passwordCalls.push(request.className);
+        if (request.className === 'account.GetPassword') {
+          return { className: 'account.Password', hint: 'the hint', srpId: 7 };
+        }
+        if (request.className === 'auth.CheckPassword') {
+          assert.equal(request.password, 'srp-proof');
+          return { className: 'auth.Authorization', user: { id: 777001 } };
+        }
+        throw new Error(`unexpected ${request.className}`);
+      },
+    });
+    const connected = await completeQrLoginWithPassword({
+      apiId: API_ID,
+      apiHash: API_HASH,
+      sessionString: required.sessionString,
+      password: 'cloud-password-sentinel',
+      clientFactory: async () => finishing,
+      srpCheck: async (state, password) => {
+        srpInputs.push({ srpId: state.srpId, password });
+        return 'srp-proof';
+      },
+    });
+    assert.equal(connected.status, 'connected');
+    assert.equal(connected.ownerUserId, OWNER_ID);
+    assert.equal(connected.sessionString, 'authorized-session');
+    assert.deepEqual(passwordCalls, ['account.GetPassword', 'auth.CheckPassword']);
+    // The plain password reaches the SRP step and nothing else — not the outcome,
+    // not the session string, not the request that goes to Telegram.
+    assert.deepEqual(srpInputs, [{ srpId: 7, password: 'cloud-password-sentinel' }]);
+    assert.equal(JSON.stringify(connected).includes('cloud-password-sentinel'), false);
+    assert.equal(finishing.disconnected, true);
+
+    // A wrong password is its own code and never ends the login session.
+    const wrong = createFakeClient({
+      async invoke(request) {
+        if (request.className === 'account.GetPassword') return { className: 'account.Password', srpId: 7 };
+        if (request.className === 'auth.CheckPassword') throw rpcError('PASSWORD_HASH_INVALID');
+        throw new Error(`unexpected ${request.className}`);
+      },
+    });
+    await assert.rejects(
+      () => completeQrLoginWithPassword({
+        apiId: API_ID, apiHash: API_HASH, sessionString: 'pending', password: 'wrong-password-sentinel',
+        clientFactory: async () => wrong, srpCheck: async () => 'srp-proof',
+      }),
+      (error) => error.code === 'OWNER_PASSWORD_INVALID' && error.status === 400
+        && error.rpc === 'PASSWORD_HASH_INVALID' && error.phase === 'password',
+    );
+
+    // The pending QR login is gone: only a new QR can continue.
+    const gone = createFakeClient({
+      async invoke(request) {
+        if (request.className === 'account.GetPassword') return { className: 'account.Password', srpId: 7 };
+        if (request.className === 'auth.CheckPassword') throw rpcError('SESSION_PASSWORD_NEEDED');
+        throw new Error(`unexpected ${request.className}`);
+      },
+    });
+    await assert.rejects(
+      () => completeQrLoginWithPassword({
+        apiId: API_ID, apiHash: API_HASH, sessionString: 'pending', password: 'cloud-password-sentinel',
+        clientFactory: async () => gone, srpCheck: async () => 'srp-proof',
+      }),
+      (error) => error.code === 'OWNER_QR_RESTART' && error.status === 409,
+    );
+
+    // The SRP challenge is single-use: a fresh one is the documented retry.
+    let checks = 0;
+    const retry = createFakeClient({
+      async invoke(request) {
+        if (request.className === 'account.GetPassword') {
+          return { className: 'account.Password', srpId: 7 + checks };
+        }
+        if (request.className === 'auth.CheckPassword') {
+          checks += 1;
+          if (checks === 1) throw rpcError('SRP_ID_INVALID');
+          return { className: 'auth.Authorization', user: { id: 777001 } };
+        }
+        throw new Error(`unexpected ${request.className}`);
+      },
+    });
+    const retried = await completeQrLoginWithPassword({
+      apiId: API_ID, apiHash: API_HASH, sessionString: 'pending', password: 'cloud-password-sentinel',
+      clientFactory: async () => retry, srpCheck: async () => 'srp-proof',
+    });
+    assert.equal(retried.status, 'connected');
+    assert.equal(checks, 2, 'the second challenge is fetched and used');
+
+    // An empty password never opens a socket.
+    await assert.rejects(
+      () => completeQrLoginWithPassword({
+        apiId: API_ID, apiHash: API_HASH, sessionString: 'pending', password: '',
+        clientFactory: async () => { throw new Error('must not connect'); },
+      }),
+      (error) => error.code === 'OWNER_PASSWORD_INVALID' && error.status === 400,
+    );
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test('after a DC migration the cloud password is checked on the home-DC session', async () => {
+  const clients = [];
+  const clientFactory = async () => {
+    const onHomeDc = clients.length === 1;
+    const client = createFakeClient({
+      session: {
+        save: () => (onHomeDc ? 'home-dc-pending-session' : 'export-dc-session'),
+        setDC() {},
+      },
+      async invoke(request) {
+        if (request.className === 'help.GetConfig') {
+          return { dcOptions: [{ id: 2, ipAddress: '149.154.167.51', port: 443, ipv6: false }] };
+        }
+        if (request.className === 'auth.ExportLoginToken') {
+          return { className: 'auth.LoginTokenMigrateTo', dcId: 2, token: Buffer.from('m') };
+        }
+        if (request.className === 'auth.ImportLoginToken') throw rpcError('SESSION_PASSWORD_NEEDED');
+        if (request.className === 'account.GetPassword') {
+          return { className: 'account.Password', hint: 'home hint' };
+        }
+        throw new Error(`unexpected ${request.className}`);
+      },
+    });
+    clients.push(client);
+    return client;
+  };
+  const required = await pollQrLogin({
+    apiId: API_ID, apiHash: API_HASH, sessionString: 'export-dc-session', clientFactory,
+  });
+  assert.equal(required.status, 'password_required');
+  // The password must be checked where the login will live, not on the DC that only
+  // exported the token.
+  assert.equal(required.sessionString, 'home-dc-pending-session');
+  assert.equal(required.hint, 'home hint');
+  assert.equal(required.migratedToDc, 2);
+});
+
 test('QR login maps Telegram errors and rejects missing session state', async () => {
   const floodFactory = async () => createFakeClient({
     async invoke() { throw rpcError('FLOOD_WAIT_42'); },
@@ -425,6 +600,74 @@ test('owner session service: QR start/poll persists to Vault in one transaction,
   assert.equal(started.ownerUserId, '777001');
   assert.equal(Object.hasOwn(started, 'sessionString'), false, 'session string must never leave the service');
   assert.ok(txCalls.includes('connect'));
+});
+
+test('owner session service: a 2FA account finishes through the password step, the password is never stored', async () => {
+  const seen = [];
+  const repository = {
+    async transaction(fn) {
+      return fn({
+        async getOwnerSession() {
+          return { status: 'disconnected', ownerUserId: null, hasSession: false };
+        },
+        async createOwnerVaultSecret({ secret }) {
+          seen.push({ vaultSecret: secret });
+          return '11111111-1111-4111-8111-111111111111';
+        },
+        async connectOwnerSession(input) {
+          seen.push({ ownerUserId: input.ownerUserId });
+        },
+      });
+    },
+  };
+  const clientFactory = async ({ sessionString }) => (sessionString === 'export-dc-session'
+    ? createFakeClient({
+      session: { save: () => 'pending-session', setDC() {} },
+      async invoke(request) {
+        if (request.className === 'auth.ExportLoginToken') throw rpcError('SESSION_PASSWORD_NEEDED');
+        if (request.className === 'account.GetPassword') return { className: 'account.Password', hint: 'the hint' };
+        throw new Error(`unexpected ${request.className}`);
+      },
+    })
+    : createFakeClient({
+      session: { save: () => 'authorized-session', setDC() {} },
+      async invoke(request) {
+        if (request.className === 'account.GetPassword') return { className: 'account.Password', srpId: 7 };
+        if (request.className === 'auth.CheckPassword') {
+          return { className: 'auth.Authorization', user: { id: 777001 } };
+        }
+        throw new Error(`unexpected ${request.className}`);
+      },
+    }));
+  const service = createOwnerSessionService({
+    repository,
+    env: {},
+    clientFactory,
+    srpCheck: async () => 'srp-proof',
+  });
+
+  const pending = await service.pollQrLogin({
+    phase: 'qr', token: 'qr-token', expiresAt: Date.now() + 30_000, sessionString: 'export-dc-session',
+  });
+  assert.equal(pending.status, 'password_required');
+  assert.equal(pending.hint, 'the hint');
+  // The state the password step continues with is the auth session Telegram asked
+  // the password on.
+  assert.equal(pending.state.sessionString, 'pending-session');
+  assert.equal(pending.state.token, 'qr-token');
+  assert.equal(seen.length, 0, 'nothing is stored before the password is accepted');
+
+  const connected = await service.completeQrLoginWithPassword(pending.state, 'cloud-password-sentinel');
+  assert.equal(connected.status, 'connected');
+  assert.equal(connected.ownerUserId, '777001');
+  assert.equal(Object.hasOwn(connected, 'sessionString'), false, 'session string must never leave the service');
+  assert.deepEqual(seen, [{ vaultSecret: 'authorized-session' }, { ownerUserId: '777001' }]);
+  assert.equal(JSON.stringify(seen).includes('cloud-password-sentinel'), false);
+
+  await assert.rejects(
+    () => service.completeQrLoginWithPassword(null, 'cloud-password-sentinel'),
+    (error) => error.code === 'OWNER_LOGIN_EXPIRED' && error.status === 409,
+  );
 });
 
 test('owner session service fails closed on invalid credential override', async () => {

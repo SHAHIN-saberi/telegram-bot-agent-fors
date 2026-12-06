@@ -439,6 +439,8 @@ test('owner-login outcomes are audited as structural facts only', async () => {
     sessionString: 'unauthorized-auth-session-sentinel',
   };
   let pollOutcome = null;
+  let passwordState = null;
+  let passwordSent = null;
   const ownerSessionService = {
     async status() {
       return { status: 'disconnected', connected: false };
@@ -447,6 +449,12 @@ test('owner-login outcomes are audited as structural facts only', async () => {
       return { status: 'qr', state: qrState };
     },
     async pollQrLogin() {
+      if (pollOutcome instanceof Error) throw pollOutcome;
+      return pollOutcome;
+    },
+    async completeQrLoginWithPassword(state, password) {
+      passwordState = state;
+      passwordSent = password;
       if (pollOutcome instanceof Error) throw pollOutcome;
       return pollOutcome;
     },
@@ -468,13 +476,13 @@ test('owner-login outcomes are audited as structural facts only', async () => {
     'content-type': 'application/json',
     'x-csrf-token': secrets.csrfToken,
   };
-  async function invoke(url, loginCookie) {
+  async function invoke(url, loginCookie, body = {}) {
     const result = {};
     const req = {
       method: 'POST',
       url,
       headers: loginCookie ? { ...headers, cookie: `${headers.cookie}; ${loginCookie}` } : headers,
-      body: {},
+      body,
       resume() {},
     };
     const res = {
@@ -560,6 +568,74 @@ test('owner-login outcomes are audited as structural facts only', async () => {
     assert.deepEqual(audits.at(-1).metadata, {
       step: 'qr/poll', ownerUserId: '777001', migratedToDc: 2,
     });
+
+    // Two-step verification: the scan is accepted, but Telegram will not hand over
+    // the authorization until the cloud password is checked on this auth session.
+    pollOutcome = {
+      status: 'password_required',
+      hint: 'my hint',
+      migratedToDc: 2,
+      state: { ...qrState, sessionString: 'home-dc-pending-session-sentinel' },
+    };
+    const passwordRequired = await invoke('/api/admin/owner-session/qr/poll', loginCookie);
+    assert.equal(passwordRequired.status, 200);
+    assert.deepEqual(passwordRequired.json, {
+      ok: true,
+      login: { status: 'password_required', hint: 'my hint', expiresAt: qrState.expiresAt },
+    });
+    assert.equal(audits.at(-1).action, 'owner_login.password_required');
+    assert.deepEqual(audits.at(-1).metadata, { step: 'qr/poll', migratedToDc: 2 });
+    // The sealed state now carries the session the password has to be checked on —
+    // in the cookie only.
+    const passwordCookie = passwordRequired.headers['set-cookie'].split(';')[0];
+    assert.notEqual(passwordCookie, loginCookie);
+    assert.equal(passwordCookie.includes('home-dc-pending-session-sentinel'), false);
+
+    // A wrong password is a retry, not a restart: the login state stays sealed.
+    const wrongPassword = new ApplicationError('OWNER_PASSWORD_INVALID', 400);
+    wrongPassword.rpc = 'PASSWORD_HASH_INVALID';
+    wrongPassword.phase = 'password';
+    pollOutcome = wrongPassword;
+    const wrongResponse = await invoke('/api/admin/owner-session/qr/password', passwordCookie, {
+      password: 'wrong-password-sentinel',
+    });
+    assert.equal(wrongResponse.status, 400);
+    assert.deepEqual(wrongResponse.json, { error: 'OWNER_PASSWORD_INVALID' });
+    assert.deepEqual(audits.at(-1).metadata, {
+      step: 'qr/password', code: 'OWNER_PASSWORD_INVALID', rpc: 'PASSWORD_HASH_INVALID',
+      phase: 'password', transport: null, cause: null, dcId: null,
+    });
+    assert.equal(passwordState.sessionString, 'home-dc-pending-session-sentinel');
+    assert.equal(passwordSent, 'wrong-password-sentinel');
+
+    pollOutcome = { status: 'connected', ownerUserId: '777001', migratedToDc: null };
+    const passwordConnected = await invoke('/api/admin/owner-session/qr/password', passwordCookie, {
+      password: 'cloud-password-sentinel',
+    });
+    assert.equal(passwordConnected.status, 200);
+    assert.deepEqual(passwordConnected.json, {
+      ok: true,
+      login: { status: 'connected', ownerUserId: '777001' },
+    });
+    assert.match(passwordConnected.headers['set-cookie'], /^owner_login_state=;/);
+    assert.deepEqual(audits.at(-1), {
+      actorAdminId: session.adminId,
+      action: 'owner_login.connected',
+      resourceType: 'owner_session',
+      metadata: { step: 'qr/password', ownerUserId: '777001', migratedToDc: null },
+    });
+
+    // Without a pending login the password step cannot run at all.
+    pollOutcome = new Error('must not run');
+    const noState = await invoke('/api/admin/owner-session/qr/password', undefined, {
+      password: 'cloud-password-sentinel',
+    });
+    assert.equal(noState.status, 409);
+    assert.deepEqual(noState.json, { error: 'OWNER_LOGIN_EXPIRED' });
+    assert.deepEqual(audits.at(-1).metadata, {
+      step: 'qr/password', code: 'OWNER_LOGIN_EXPIRED', rpc: null,
+      phase: null, transport: null, cause: null, dcId: null,
+    });
   } finally {
     console.error = originalError;
   }
@@ -567,6 +643,11 @@ test('owner-login outcomes are audited as structural facts only', async () => {
     JSON.stringify(audits).includes('unauthorized-auth-session-sentinel'),
     false,
     'the auth session must never reach the audit trail',
+  );
+  assert.equal(
+    JSON.stringify(audits).includes('password-sentinel'),
+    false,
+    'the cloud password must never reach the audit trail',
   );
 });
 

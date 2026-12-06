@@ -84,6 +84,17 @@ const RESTART_RPC_ERRORS = new Set([
   'SESSION_EXPIRED',
 ]);
 
+// A scanned QR on an account with two-step verification is NOT answered with
+// auth.loginTokenSuccess: Telegram raises this RPC error instead, and the login is
+// finished on the same auth session with account.getPassword + auth.checkPassword.
+// GramJS' own signInUserWithQrCode catches exactly this error and falls back to its
+// password step; the panel has to do the same and ask the owner for the password.
+const PASSWORD_REQUIRED_RPC = 'SESSION_PASSWORD_NEEDED';
+// Internal marker that turns the RPC error into a normal step outcome.
+const PASSWORD_REQUIRED_RESULT = Object.freeze({ className: 'auth.SessionPasswordNeeded' });
+// The SRP challenge is single-use; these mean "fetch a fresh one and try again".
+const SRP_RETRY_ERRORS = new Set(['SRP_ID_INVALID', 'SRP_PASSWORD_CHANGED']);
+
 /** Keep the Telegram error name on the mapped error for the audit trail. */
 function withRpc(mapped, message) {
   if (message && /^[A-Z0-9_]{1,64}$/.test(message)) mapped.rpc = message;
@@ -108,6 +119,16 @@ function mapPhaseError(error, phase) {
     // the public default, and only an unpublished pair can replace it.
     if (message === 'API_ID_PUBLISHED_FLOOD') {
       return withRpc(authError('MTProto_API_ID_PUBLISHED', 503), message);
+    }
+    // The cloud password on the QR password step was wrong (or empty).
+    if (['PASSWORD_HASH_INVALID', 'PASSWORD_EMPTY'].includes(message)) {
+      return withRpc(authError('OWNER_PASSWORD_INVALID', 400), message);
+    }
+    // The password step itself was refused: the pending QR login is gone, so only a
+    // new QR can continue. In the QR steps this error never gets here — it is
+    // intercepted first and becomes the "ask the owner for the password" outcome.
+    if (message === PASSWORD_REQUIRED_RPC) {
+      return withRpc(authError('OWNER_QR_RESTART', 409), message);
     }
     if (RESTART_RPC_ERRORS.has(message)) {
       return withRpc(authError('OWNER_QR_RESTART', 409), message);
@@ -309,7 +330,29 @@ async function exportLoginToken(client, credentials, timeouts = MTPROTO_TIMEOUTS
   } catch (error) {
     if (error instanceof ApplicationError) throw error;
     logSafeFailure('owner_qr_invoke_failed', 'invoke', error);
+    // The scan was accepted and the account has two-step verification: the login
+    // continues with the cloud password on this same auth session.
+    if (rpcErrorMessage(error) === PASSWORD_REQUIRED_RPC) return PASSWORD_REQUIRED_RESULT;
     throw mapPhaseError(error, 'invoke');
+  }
+}
+
+/**
+ * The account's own password hint for the panel's password prompt. Best effort: the
+ * hint is a convenience and must never be the reason a login step fails.
+ */
+async function passwordHint(client, timeouts = MTPROTO_TIMEOUTS) {
+  try {
+    const Api = await loadApi();
+    const state = await settleWithin(
+      client.invoke(new Api.account.GetPassword({})), timeouts.invokeMs, 'MTProto_RPC_FAILED',
+    );
+    const hint = typeof state?.hint === 'string'
+      ? state.hint.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 64)
+      : '';
+    return hint.length > 0 ? hint : null;
+  } catch {
+    return null;
   }
 }
 
@@ -410,6 +453,18 @@ async function interpretExportResult(result, client, context = {}) {
   const Api = await loadApi();
   const className = result?.className;
 
+  if (className === PASSWORD_REQUIRED_RESULT.className) {
+    return Object.freeze({
+      status: 'password_required',
+      // The auth session that has to finish the login: after a DC migration this is
+      // the session created on the account's home DC, not the one that exported the
+      // token.
+      sessionString: savedSessionString(client),
+      hint: await passwordHint(client, timeouts),
+      migratedToDc,
+    });
+  }
+
   if (className === 'auth.LoginTokenSuccess'
       && result.authorization?.className === 'auth.Authorization') {
     const user = result.authorization.user;
@@ -446,7 +501,13 @@ async function interpretExportResult(result, client, context = {}) {
           migrated.invoke(new Api.auth.ImportLoginToken({ token: result.token })),
           timeouts.invokeMs,
           'MTProto_RPC_FAILED',
-        );
+        ).catch((error) => {
+          if (error instanceof ApplicationError) throw error;
+          // Same rule as the export: the scan is accepted, the account has two-step
+          // verification, and the password is checked on this (home DC) session.
+          if (rpcErrorMessage(error) === PASSWORD_REQUIRED_RPC) return PASSWORD_REQUIRED_RESULT;
+          throw error;
+        });
         return await interpretExportResult(imported, migrated, {
           timeouts, factory, transport, depth: depth + 1, migratedToDc: dcId,
         });
@@ -473,6 +534,104 @@ async function interpretExportResult(result, client, context = {}) {
   }
 
   throw authError('OWNER_QR_FAILED', 502);
+}
+
+/** Load GramJS' SRP helper lazily, like the client itself. */
+async function loadPasswordHelper() {
+  try {
+    const { computeCheck } = await import('telegram/Password.js');
+    if (typeof computeCheck !== 'function') {
+      throw new Error('telegram/Password did not expose computeCheck');
+    }
+    return { computeCheck };
+  } catch (error) {
+    logSafeFailure('owner_qr_client_failed', 'client', error);
+    throw mapPhaseError(error, 'client');
+  }
+}
+
+/**
+ * Finish a QR login that Telegram answered with SESSION_PASSWORD_NEEDED.
+ *
+ * The plain cloud password is used once, in memory, to compute the SRP proof
+ * (account.getPassword → auth.checkPassword, exactly like GramJS signInWithPassword).
+ * Only the proof goes over the wire; the password is never stored, logged or
+ * returned, and the authorized session string goes to the caller that writes it to
+ * the Vault — never to a browser.
+ *
+ * @param {object} options
+ * @param {(state: object, password: string) => Promise<object>} [options.srpCheck]
+ *   SRP proof builder; defaults to GramJS' computeCheck.
+ */
+export async function completeQrLoginWithPassword({
+  apiId, apiHash, sessionString, password, clientFactory, srpCheck = null,
+  transport = 'auto', timeouts = MTPROTO_TIMEOUTS,
+} = {}) {
+  if (typeof sessionString !== 'string' || sessionString.length < 1) {
+    throw authError('OWNER_LOGIN_EXPIRED', 409);
+  }
+  if (typeof password !== 'string' || password.length < 1 || password.length > 256) {
+    throw authError('OWNER_PASSWORD_INVALID', 400);
+  }
+  const credentials = assertApiCredentials({ apiId, apiHash });
+  const factory = clientFactory ?? defaultClientFactory(credentials);
+  const computeSrpCheck = srpCheck ?? (async (state, plain) => {
+    const { computeCheck } = await loadPasswordHelper();
+    return computeCheck(state, plain);
+  });
+  const { client } = await createAndConnect({ factory, sessionString, transport, timeouts });
+  try {
+    const Api = await loadApi();
+    let result = null;
+    // The SRP challenge is single-use: SRP_ID_INVALID / SRP_PASSWORD_CHANGED mean the
+    // server wants a fresh account.getPassword, which is the documented retry.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const state = await settleWithin(
+        client.invoke(new Api.account.GetPassword({})),
+        timeouts.invokeMs,
+        'MTProto_RPC_FAILED',
+      );
+      let check;
+      try {
+        check = await computeSrpCheck(state, password);
+      } catch (error) {
+        logSafeFailure('owner_qr_password_failed', 'srp', error);
+        throw authError('OWNER_QR_FAILED', 502);
+      }
+      try {
+        result = await settleWithin(
+          client.invoke(new Api.auth.CheckPassword({ password: check })),
+          timeouts.invokeMs,
+          'MTProto_RPC_FAILED',
+        );
+        break;
+      } catch (error) {
+        if (error instanceof ApplicationError) throw error;
+        if (attempt === 0 && SRP_RETRY_ERRORS.has(rpcErrorMessage(error))) continue;
+        throw error;
+      }
+    }
+    if (result?.className !== 'auth.Authorization') throw authError('OWNER_QR_FAILED', 502);
+    const ownerUserId = mtprotoUserId(result.user?.id);
+    if (!ownerUserId) throw authError('OWNER_QR_FAILED', 502);
+    return Object.freeze({
+      status: 'connected',
+      ownerUserId,
+      sessionString: savedSessionString(client),
+      migratedToDc: null,
+    });
+  } catch (error) {
+    if (!(error instanceof ApplicationError)) {
+      logSafeFailure('owner_qr_password_failed', 'password', error);
+    }
+    // Every failure of this step says so in the audit trail, timeouts included.
+    throw tagFailure(
+      error instanceof ApplicationError ? error : mapPhaseError(error, 'invoke'),
+      { phase: 'password' },
+    );
+  } finally {
+    await disconnectQuietly(client, timeouts);
+  }
 }
 
 // Best-effort invalidation of the MTProto session on Telegram's side.

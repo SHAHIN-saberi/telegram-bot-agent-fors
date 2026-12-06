@@ -73,7 +73,11 @@ export function createOwnerSessionService({
           ownerUserId: outcome.ownerUserId,
           sessionString: outcome.sessionString,
         });
-        return Object.freeze({ status: 'connected', ownerUserId: outcome.ownerUserId });
+        return Object.freeze({
+          status: 'connected',
+          ownerUserId: outcome.ownerUserId,
+          migratedToDc: outcome.migratedToDc ?? null,
+        });
       }
       return Object.freeze({
         status: 'qr',
@@ -102,7 +106,12 @@ export function createOwnerSessionService({
           ownerUserId: outcome.ownerUserId,
           sessionString: outcome.sessionString,
         });
-        return Object.freeze({ status: 'connected', ownerUserId: outcome.ownerUserId });
+        return Object.freeze({
+          status: 'connected',
+          ownerUserId: outcome.ownerUserId,
+          // Audit fact only: the account's home DC when the login had to move there.
+          migratedToDc: outcome.migratedToDc ?? null,
+        });
       }
       return Object.freeze({
         status: 'waiting',

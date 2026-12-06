@@ -27,7 +27,12 @@ function rpcError(errorMessage) {
 function createFakeClient(overrides = {}) {
   const { invoke: userInvoke, ...rest } = overrides;
   const client = {
-    session: { save: () => 'saved-session-string-not-a-secret-placeholder' },
+    session: {
+      save: () => 'saved-session-string-not-a-secret-placeholder',
+      setDC(dcId, ip, port) {
+        client.dc = { dcId, ip, port };
+      },
+    },
     disconnected: false,
     connected: false,
     switchedDc: null,
@@ -158,27 +163,163 @@ test('QR login: request mints a token, poll waits, scan connects — each step a
   assert.ok(connected.sessionString.length > 0);
 });
 
-test('QR login migrates to the account home DC like GramJS does', async () => {
+test('QR login migrates to the account home DC on a brand-new auth key', async () => {
   const events = [];
-  const client = createFakeClient({
-    async invoke(request) {
-      events.push(request.className);
-      if (request.className === 'auth.ExportLoginToken') {
-        return { className: 'auth.LoginTokenMigrateTo', dcId: 2, token: Buffer.from('migrate-token') };
-      }
-      if (request.className === 'auth.ImportLoginToken') return loginSuccess();
-      throw new Error(`unexpected ${request.className}`);
-    },
-  });
-  const outcome = await requestQrLogin({
-    apiId: API_ID, apiHash: API_HASH,
-    clientFactory: async () => client,
+  const factoryCalls = [];
+  const clients = [];
+  const clientFactory = async ({ sessionString, useWss }) => {
+    factoryCalls.push({ sessionString, useWss });
+    const onHomeDc = clients.length === 1;
+    const client = createFakeClient({
+      session: {
+        save: () => (onHomeDc ? 'home-dc-session-string' : 'export-dc-session-string'),
+        setDC(dcId, ip, port) {
+          client.dc = { dcId, ip, port };
+        },
+      },
+      async invoke(request) {
+        events.push(request.className);
+        if (request.className === 'help.GetConfig') {
+          return {
+            dcOptions: [
+              { id: 4, ipAddress: '149.154.167.91', port: 443, ipv6: false },
+              { id: 2, ipAddress: '149.154.167.52', port: 443, ipv6: false, mediaOnly: true },
+              { id: 2, ipAddress: '149.154.167.53', port: 443, ipv6: false, tcpoOnly: true },
+              { id: 2, ipAddress: '149.154.167.51', port: 443, ipv6: false },
+              { id: 2, ipAddress: '2001:67c:4e8:f004::a', port: 443, ipv6: true },
+            ],
+          };
+        }
+        if (request.className === 'auth.ExportLoginToken') {
+          return { className: 'auth.LoginTokenMigrateTo', dcId: 2, token: Buffer.from('migrate-token') };
+        }
+        if (request.className === 'auth.ImportLoginToken') {
+          assert.equal(request.token.toString(), 'migrate-token', 'the migrated token is imported');
+          return loginSuccess();
+        }
+        throw new Error(`unexpected ${request.className}`);
+      },
+    });
+    clients.push(client);
+    return client;
+  };
+
+  const outcome = await pollQrLogin({
+    apiId: API_ID, apiHash: API_HASH, sessionString: 'export-dc-session-string', clientFactory,
   });
   assert.equal(outcome.status, 'connected');
   assert.equal(outcome.ownerUserId, OWNER_ID);
-  assert.equal(client.switchedDc, 2);
-  assert.deepEqual(events, ['auth.ExportLoginToken', 'auth.ImportLoginToken']);
-  assert.equal(client.disconnected, true);
+  assert.equal(outcome.migratedToDc, 2);
+  // The session that gets stored is the one created on the account's home DC.
+  assert.equal(outcome.sessionString, 'home-dc-session-string');
+  // Regression: GramJS' own _switchDC on a StringSession clears the auth key, but
+  // connect() → session.load() restores the original key from the string, so the new
+  // DC receives the old DC's key, never answers, and every poll fails with
+  // MTProto_CONNECT_FAILED. The new DC must get a fresh session and a fresh key.
+  assert.equal(clients[0].switchedDc, null, '_switchDC must not be used on a StringSession');
+  assert.deepEqual(factoryCalls.map((call) => call.sessionString), ['export-dc-session-string', '']);
+  assert.deepEqual(clients[1].dc, { dcId: 2, ip: '149.154.167.51', port: 443 });
+  assert.deepEqual(events, ['auth.ExportLoginToken', 'help.GetConfig', 'auth.ImportLoginToken']);
+  assert.equal(clients[0].disconnected, true);
+  assert.equal(clients[1].disconnected, true);
+});
+
+test('a DC migration that cannot finish says where it failed', async () => {
+  const originalError = console.error;
+  console.error = () => {};
+  const timeouts = { connectMs: 40, invokeMs: 40, disconnectMs: 40 };
+  try {
+    // The new DC never answers: the failure must name the migration, the DC and the port.
+    const hungOnHomeDc = async ({ sessionString }) => (sessionString === ''
+      ? createFakeClient({ async connect() { await new Promise(() => {}); } })
+      : createFakeClient({
+        async invoke(request) {
+          if (request.className === 'help.GetConfig') {
+            return { dcOptions: [{ id: 2, ipAddress: '149.154.167.51', port: 443, ipv6: false }] };
+          }
+          if (request.className === 'auth.ExportLoginToken') {
+            return { className: 'auth.LoginTokenMigrateTo', dcId: 2, token: Buffer.from('m') };
+          }
+          throw new Error(`unexpected ${request.className}`);
+        },
+      }));
+    await assert.rejects(
+      () => pollQrLogin({
+        apiId: API_ID, apiHash: API_HASH, sessionString: 'export-dc', clientFactory: hungOnHomeDc, timeouts,
+      }),
+      (error) => error.code === 'MTProto_CONNECT_FAILED'
+        && error.phase === 'migrate'
+        && error.dcId === 2
+        && error.transport === 'port443'
+        && error.cause === 'TIMEOUT',
+    );
+
+    // The target DC is not in the config at all: a failed step, not a hung one.
+    const unknownDc = async () => createFakeClient({
+      async invoke(request) {
+        if (request.className === 'help.GetConfig') return { dcOptions: [{ id: 4, ipAddress: '149.154.167.91' }] };
+        if (request.className === 'auth.ExportLoginToken') {
+          return { className: 'auth.LoginTokenMigrateTo', dcId: 2, token: Buffer.from('m') };
+        }
+        throw new Error(`unexpected ${request.className}`);
+      },
+    });
+    await assert.rejects(
+      () => pollQrLogin({ apiId: API_ID, apiHash: API_HASH, sessionString: 'export-dc', clientFactory: unknownDc }),
+      (error) => error.code === 'OWNER_QR_FAILED' && error.phase === 'migrate' && error.dcId === 2,
+    );
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test('a connect failure records its port and cause for the audit trail', async () => {
+  const originalError = console.error;
+  console.error = () => {};
+  const timeouts = { connectMs: 40, invokeMs: 40, disconnectMs: 40 };
+  try {
+    // A transport error on both ports: the last attempt's port and the syscall name.
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID, apiHash: API_HASH, timeouts,
+        clientFactory: async () => createFakeClient({
+          async connect() {
+            const error = new Error('connect ECONNREFUSED 149.154.167.91:443');
+            error.code = 'ECONNREFUSED';
+            throw error;
+          },
+        }),
+      }),
+      (error) => error.code === 'MTProto_CONNECT_FAILED'
+        && error.phase === 'connect'
+        && error.transport === 'port80'
+        && error.cause === 'ECONNREFUSED',
+    );
+
+    // connect() resolved without a socket (GramJS reports this instead of throwing).
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID, apiHash: API_HASH, timeouts, transport: 'wss',
+        clientFactory: async () => createFakeClient({ async connect() { return false; } }),
+      }),
+      (error) => error.code === 'MTProto_CONNECT_FAILED'
+        && error.transport === 'port443'
+        && error.cause === 'NOT_CONNECTED',
+    );
+
+    // A socket that never answers is our own bound, not a transport error.
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID, apiHash: API_HASH, timeouts, transport: 'wss',
+        clientFactory: async () => createFakeClient({ async connect() { await new Promise(() => {}); } }),
+      }),
+      (error) => error.code === 'MTProto_CONNECT_FAILED'
+        && error.transport === 'port443'
+        && error.cause === 'TIMEOUT',
+    );
+  } finally {
+    console.error = originalError;
+  }
 });
 
 test('QR login maps Telegram errors and rejects missing session state', async () => {

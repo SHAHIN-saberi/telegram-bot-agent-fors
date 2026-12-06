@@ -504,7 +504,10 @@ test('owner-login outcomes are audited as structural facts only', async () => {
       actorAdminId: session.adminId,
       action: 'owner_login.failed',
       resourceType: 'owner_session',
-      metadata: { step: 'qr/poll', code: 'OWNER_QR_RESTART', rpc: 'AUTH_RESTART' },
+      metadata: {
+        step: 'qr/poll', code: 'OWNER_QR_RESTART', rpc: 'AUTH_RESTART',
+        phase: null, transport: null, cause: null, dcId: null,
+      },
     });
 
     // Anything that is not a Telegram error name stays out of the metadata.
@@ -515,12 +518,30 @@ test('owner-login outcomes are audited as structural facts only', async () => {
     assert.equal(genericResponse.status, 502);
     assert.equal(audits.at(-1).metadata.rpc, null);
 
+    // The structural facts a retry needs to be diagnosed without function logs:
+    // which phase, which port, a bound timeout vs. a transport error, which DC.
+    const migrated = new ApplicationError('MTProto_CONNECT_FAILED', 502);
+    migrated.phase = 'migrate';
+    migrated.dcId = 2;
+    migrated.transport = 'port443';
+    migrated.cause = 'TIMEOUT';
+    pollOutcome = migrated;
+    const migratedResponse = await invoke('/api/admin/owner-session/qr/poll', loginCookie);
+    assert.equal(migratedResponse.status, 502);
+    assert.deepEqual(audits.at(-1).metadata, {
+      step: 'qr/poll', code: 'MTProto_CONNECT_FAILED', rpc: null,
+      phase: 'migrate', transport: 'port443', cause: 'TIMEOUT', dcId: 2,
+    });
+
     // A missing cookie is audited too, and the service is never called.
     pollOutcome = new Error('must not run');
     const expired = await invoke('/api/admin/owner-session/qr/poll');
     assert.equal(expired.status, 409);
     assert.deepEqual(expired.json, { error: 'OWNER_LOGIN_EXPIRED' });
-    assert.deepEqual(audits.at(-1).metadata, { step: 'qr/poll', code: 'OWNER_LOGIN_EXPIRED', rpc: null });
+    assert.deepEqual(audits.at(-1).metadata, {
+      step: 'qr/poll', code: 'OWNER_LOGIN_EXPIRED', rpc: null,
+      phase: null, transport: null, cause: null, dcId: null,
+    });
 
     pollOutcome = { status: 'connected', ownerUserId: '777001' };
     const connected = await invoke('/api/admin/owner-session/qr/poll', loginCookie);
@@ -529,7 +550,15 @@ test('owner-login outcomes are audited as structural facts only', async () => {
       actorAdminId: session.adminId,
       action: 'owner_login.connected',
       resourceType: 'owner_session',
-      metadata: { step: 'qr/poll', ownerUserId: '777001' },
+      metadata: { step: 'qr/poll', ownerUserId: '777001', migratedToDc: null },
+    });
+
+    // A login that had to move to the account's home DC is recorded as such.
+    pollOutcome = { status: 'connected', ownerUserId: '777001', migratedToDc: 2 };
+    const migratedConnected = await invoke('/api/admin/owner-session/qr/poll', loginCookie);
+    assert.equal(migratedConnected.status, 200);
+    assert.deepEqual(audits.at(-1).metadata, {
+      step: 'qr/poll', ownerUserId: '777001', migratedToDc: 2,
     });
   } finally {
     console.error = originalError;

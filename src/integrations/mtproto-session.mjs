@@ -150,12 +150,41 @@ export async function settleWithin(promise, ms, code, status = 502) {
       new Promise((_, reject) => {
         // Not unref'd: the timer is the only thing that can end a step whose
         // socket promise never settles, so it must keep the loop alive.
-        timer = setTimeout(() => reject(authError(code, status)), ms);
+        const timeoutError = authError(code, status);
+        // Lets the audit trail tell "the step never answered" from "the step failed".
+        timeoutError.timeout = true;
+        timer = setTimeout(() => reject(timeoutError), ms);
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/**
+ * Structural facts for the audit trail: which phase failed, on which port, and why —
+ * never a message, a host or session data. `TIMEOUT` is our own bound; anything else
+ * is the transport error name (ECONNREFUSED, ECONNRESET, …) or the error class.
+ */
+function describeCause(error) {
+  if (!error || typeof error !== 'object') return null;
+  if (error.timeout === true) return 'TIMEOUT';
+  const tagged = typeof error.cause === 'string' ? error.cause : null;
+  if (tagged && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(tagged)) return tagged;
+  if (error instanceof ApplicationError) return null;
+  const code = typeof error.code === 'string' ? error.code : null;
+  if (code && /^[A-Z][A-Z0-9_]{1,63}$/.test(code)) return code;
+  const name = typeof error.name === 'string' ? error.name : null;
+  return name && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ? name : null;
+}
+
+function tagFailure(error, fields) {
+  if (!error || typeof error !== 'object') return error;
+  for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined || value === null) continue;
+    error[key] = value;
+  }
+  return error;
 }
 
 async function disconnectQuietly(client, timeouts = MTPROTO_TIMEOUTS) {
@@ -176,8 +205,16 @@ async function disconnectQuietly(client, timeouts = MTPROTO_TIMEOUTS) {
  * return value and `client.connected` are therefore checked, and the step is
  * bounded. A serverless egress path can reject one port, so the default is 443
  * first with one automatic retry on port 80. `transport` pins a single one.
+ *
+ * `dc` points a session at one exact data center before the socket opens: GramJS
+ * only falls back to its default DC when the session has no address yet.
+ *
+ * Resolves with the connected client and the transport that worked, so a follow-up
+ * connection (the DC migration) can pin it instead of paying for a second attempt.
  */
-async function createAndConnect({ factory, sessionString, transport = 'auto', timeouts = MTPROTO_TIMEOUTS }) {
+async function createAndConnect({
+  factory, sessionString, transport = 'auto', timeouts = MTPROTO_TIMEOUTS, dc = null,
+}) {
   const useWssAttempts = transport === 'tcp' ? [false] : transport === 'wss' ? [true] : [true, false];
   let lastError = null;
   for (const useWss of useWssAttempts) {
@@ -189,17 +226,27 @@ async function createAndConnect({ factory, sessionString, transport = 'auto', ti
       throw mapPhaseError(error, 'client');
     }
     try {
+      if (dc) {
+        if (typeof client?.session?.setDC !== 'function') {
+          throw authError('MTProto_CLIENT_UNAVAILABLE', 503);
+        }
+        client.session.setDC(dc.id, dc.ipAddress, useWss ? 443 : 80);
+      }
       const connected = await settleWithin(
         client.connect?.(), timeouts.connectMs, 'MTProto_CONNECT_FAILED',
       );
       if (connected === false || client.connected !== true) {
-        throw authError('MTProto_CONNECT_FAILED', 502);
+        throw tagFailure(authError('MTProto_CONNECT_FAILED', 502), { cause: 'NOT_CONNECTED' });
       }
-      return client;
+      return { client, useWss };
     } catch (error) {
-      lastError = error;
       // On Node, GramJS' "WSS" switch only moves the same TCP transport to port 443.
       logSafeFailure('owner_qr_connect_failed', useWss ? 'port443' : 'port80', error);
+      lastError = tagFailure(mapPhaseError(error, 'connect'), {
+        phase: 'connect',
+        transport: useWss ? 'port443' : 'port80',
+        cause: describeCause(error),
+      });
       await disconnectQuietly(client, timeouts);
     }
   }
@@ -281,10 +328,12 @@ export async function requestQrLogin({
 } = {}) {
   const credentials = assertApiCredentials({ apiId, apiHash });
   const factory = clientFactory ?? defaultClientFactory(credentials);
-  const client = await createAndConnect({ factory, sessionString, transport, timeouts });
+  const { client, useWss } = await createAndConnect({ factory, sessionString, transport, timeouts });
   try {
     const result = await exportLoginToken(client, credentials, timeouts);
-    return await interpretExportResult(result, client, timeouts);
+    return await interpretExportResult(result, client, {
+      timeouts, factory, transport: useWss ? 'wss' : 'tcp',
+    });
   } finally {
     await disconnectQuietly(client, timeouts);
   }
@@ -292,7 +341,7 @@ export async function requestQrLogin({
 
 // Polls the same auth session. Returns:
 //   { status: 'qr', token, expiresAt, sessionString }  — not scanned yet (token may rotate)
-//   { status: 'connected', ownerUserId, sessionString } — scan confirmed
+//   { status: 'connected', ownerUserId, sessionString, migratedToDc } — scan confirmed
 export async function pollQrLogin({
   apiId, apiHash, sessionString, clientFactory, transport = 'auto', timeouts = MTPROTO_TIMEOUTS,
 } = {}) {
@@ -301,10 +350,12 @@ export async function pollQrLogin({
   }
   const credentials = assertApiCredentials({ apiId, apiHash });
   const factory = clientFactory ?? defaultClientFactory(credentials);
-  const client = await createAndConnect({ factory, sessionString, transport, timeouts });
+  const { client, useWss } = await createAndConnect({ factory, sessionString, transport, timeouts });
   try {
     const result = await exportLoginToken(client, credentials, timeouts);
-    return await interpretExportResult(result, client, timeouts);
+    return await interpretExportResult(result, client, {
+      timeouts, factory, transport: useWss ? 'wss' : 'tcp',
+    });
   } finally {
     await disconnectQuietly(client, timeouts);
   }
@@ -320,7 +371,42 @@ export function mtprotoUserId(value) {
   return text;
 }
 
-async function interpretExportResult(result, client, timeouts = MTPROTO_TIMEOUTS) {
+/**
+ * The address of a data center, read from the config the connected client can
+ * already reach. Only a plain IPv4 option is usable: the login runs on the default
+ * TCP transport, so media-only, obfuscated-only and secret options are skipped.
+ */
+async function resolveDcAddress(client, dcId, timeouts = MTPROTO_TIMEOUTS) {
+  const Api = await loadApi();
+  let config;
+  try {
+    config = await settleWithin(
+      client.invoke(new Api.help.GetConfig({})), timeouts.invokeMs, 'MTProto_RPC_FAILED',
+    );
+  } catch (error) {
+    if (error instanceof ApplicationError) throw error;
+    logSafeFailure('owner_qr_invoke_failed', 'migrate', error);
+    throw mapPhaseError(error, 'invoke');
+  }
+  const options = Array.isArray(config?.dcOptions) ? config.dcOptions : [];
+  const candidates = options.filter((option) => Number(option?.id) === dcId && option?.ipv6 !== true);
+  const withoutSecret = (option) => !(option.secret && option.secret.length > 0);
+  const usable = candidates.find((option) => !option.mediaOnly && !option.tcpoOnly && withoutSecret(option))
+    ?? candidates.find((option) => !option.mediaOnly && !option.tcpoOnly)
+    ?? candidates[0];
+  const ipAddress = typeof usable?.ipAddress === 'string' ? usable.ipAddress : '';
+  if (ipAddress.length < 1 || ipAddress.length > 64) throw authError('OWNER_QR_FAILED', 502);
+  return ipAddress;
+}
+
+async function interpretExportResult(result, client, context = {}) {
+  const {
+    timeouts = MTPROTO_TIMEOUTS,
+    factory = null,
+    transport = 'auto',
+    depth = 0,
+    migratedToDc = null,
+  } = context;
   const Api = await loadApi();
   const className = result?.className;
 
@@ -333,28 +419,44 @@ async function interpretExportResult(result, client, timeouts = MTPROTO_TIMEOUTS
       status: 'connected',
       ownerUserId,
       sessionString: savedSessionString(client),
+      migratedToDc,
     });
   }
 
   if (className === 'auth.LoginTokenMigrateTo') {
-    // Account home DC differs from the connected one: move and import there,
-    // exactly like GramJS signInUserWithQrCode does.
-    const dcId = result.dcId;
-    const migrateToken = result.token;
+    // The scan was accepted and the account's home DC is not the one the token was
+    // exported on. GramJS' own `_switchDC` cannot finish this on a StringSession: it
+    // clears the auth key, but `connect()` → `session.load()` restores the original
+    // key from the string, so the new DC receives the old DC's key, never answers,
+    // and connect() hangs until the bound expires — every poll then reports
+    // MTProto_CONNECT_FAILED with no RPC. A fresh client with a fresh auth key on the
+    // target DC is the only correct continuation.
+    const dcId = Number(result.dcId);
+    if (!Number.isSafeInteger(dcId) || dcId < 1 || dcId > 1_000) {
+      throw authError('OWNER_QR_FAILED', 502);
+    }
+    if (!factory || depth >= 2) throw authError('OWNER_QR_FAILED', 502);
     try {
-      if (typeof client._switchDC === 'function') {
-        await settleWithin(client._switchDC(dcId), timeouts.connectMs, 'MTProto_CONNECT_FAILED');
+      const ipAddress = await resolveDcAddress(client, dcId, timeouts);
+      const { client: migrated } = await createAndConnect({
+        factory, sessionString: '', transport, timeouts, dc: { id: dcId, ipAddress },
+      });
+      try {
+        const imported = await settleWithin(
+          migrated.invoke(new Api.auth.ImportLoginToken({ token: result.token })),
+          timeouts.invokeMs,
+          'MTProto_RPC_FAILED',
+        );
+        return await interpretExportResult(imported, migrated, {
+          timeouts, factory, transport, depth: depth + 1, migratedToDc: dcId,
+        });
+      } finally {
+        await disconnectQuietly(migrated, timeouts);
       }
-      const imported = await settleWithin(
-        client.invoke(new Api.auth.ImportLoginToken({ token: migrateToken })),
-        timeouts.invokeMs,
-        'MTProto_RPC_FAILED',
-      );
-      return interpretExportResult(imported, client, timeouts);
     } catch (error) {
-      if (error instanceof ApplicationError) throw error;
-      logSafeFailure('owner_qr_invoke_failed', 'invoke', error);
-      throw mapPhaseError(error, 'invoke');
+      if (error instanceof ApplicationError) throw tagFailure(error, { phase: 'migrate', dcId });
+      logSafeFailure('owner_qr_invoke_failed', 'migrate', error);
+      throw tagFailure(mapPhaseError(error, 'invoke'), { phase: 'migrate', dcId });
     }
   }
 

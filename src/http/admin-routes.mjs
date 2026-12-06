@@ -146,11 +146,19 @@ async function recordOwnerLoginEvent(repository, session, action, metadata) {
 }
 
 function ownerLoginFailureMetadata(step, error) {
+  const safe = (value, pattern) => (typeof value === 'string' && pattern.test(value) ? value : null);
   return {
     step,
     code: typeof error?.code === 'string' ? error.code.slice(0, 80) : null,
-    rpc: typeof error?.rpc === 'string' && /^[A-Z0-9_]{1,64}$/.test(error.rpc)
-      ? error.rpc : null,
+    rpc: safe(error?.rpc, /^[A-Z0-9_]{1,64}$/),
+    // Which phase failed and why, so a retry can be diagnosed without function logs:
+    // connect vs. the DC migration, the port, a bound timeout vs. a transport error.
+    phase: safe(error?.phase, /^[a-z]{1,32}$/),
+    transport: safe(error?.transport, /^[a-z0-9]{1,16}$/),
+    cause: safe(error?.cause, /^[A-Za-z][A-Za-z0-9_]{0,63}$/)
+      ?? (error?.timeout === true ? 'TIMEOUT' : null),
+    dcId: Number.isSafeInteger(error?.dcId) && error.dcId > 0 && error.dcId <= 1_000
+      ? error.dcId : null,
   };
 }
 
@@ -394,6 +402,7 @@ export function createAdminHandler({
         repository, full.session, 'owner_login.connected', {
           step: stepName,
           ownerUserId: result.ownerUserId ?? null,
+          migratedToDc: Number.isSafeInteger(result.migratedToDc) ? result.migratedToDc : null,
         },
       );
       if (route === '/owner-session/qr/start') {

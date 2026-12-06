@@ -7,10 +7,14 @@ function authError(code, status = 400) {
 }
 
 // Telegram Desktop's publicly published api pair (client source, not a secret).
-// Used only as a default so the owner never has to register an application at
-// my.telegram.org; TELEGRAM_API_ID/TELEGRAM_API_HASH in the environment override it.
+// It is only a fallback so the panel can start without configuration;
+// TELEGRAM_API_ID/TELEGRAM_API_HASH in the environment override it and are the
+// supported path, because Telegram's API terms require every application to use
+// its own pair and may refuse a published one (API_ID_PUBLISHED_FLOOD).
+// The hash below must stay exactly the value tdesktop ships: a different 32-hex
+// string is a different app and Telegram answers API_ID_INVALID/API_HASH_INVALID.
 const DESKTOP_API_ID = 2040;
-const DESKTOP_API_HASH = 'b18441a1ff607e10a989891a570bbf15';
+const DESKTOP_API_HASH = 'b18441a1ff607e10a989891a5462e627';
 
 export function resolveMtprotoCredentials(env = process.env) {
   const rawId = env.TELEGRAM_API_ID;
@@ -79,6 +83,11 @@ function mapPhaseError(error, phase) {
     if (flood) return authError(`FLOOD_WAIT_${flood[1]}`, 429);
     if (['API_ID_INVALID', 'API_HASH_INVALID'].includes(message)) {
       return authError('MTProto_API_CREDENTIALS_INVALID', 503);
+    }
+    // "This API id was published somewhere, you can't use it now": the built-in
+    // Desktop pair is the usual victim, and only an own pair can replace it.
+    if (message === 'API_ID_PUBLISHED_FLOOD') {
+      return authError('MTProto_API_ID_PUBLISHED', 503);
     }
   }
   if (phase === 'client') return authError('MTProto_CLIENT_UNAVAILABLE', 503);

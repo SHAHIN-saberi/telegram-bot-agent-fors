@@ -84,6 +84,9 @@ test('credential resolution: Telegram Desktop default, env override, fail-closed
   assert.equal(fallback.source, 'desktop_default');
   assert.equal(fallback.apiId, 2040);
   assert.match(fallback.apiHash, /^[0-9a-f]{32}$/);
+  // Regression: the fallback hash was a different 32-hex string, so Telegram
+  // answered API_ID_INVALID and the QR login could never start.
+  assert.equal(fallback.apiHash, 'b18441a1ff607e10a989891a5462e627');
 
   const override = resolveMtprotoCredentials({
     TELEGRAM_API_ID: '12345678',
@@ -692,6 +695,18 @@ test('QR login separates client, connect and RPC failures and falls back from WS
         }),
       }),
       (error) => error.code === 'MTProto_RPC_FAILED' && error.status === 502,
+    );
+
+    // (5b) A published api_id is refused by Telegram until an own pair is configured.
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID,
+        apiHash: API_HASH,
+        clientFactory: async () => createFakeClient({
+          async invoke() { throw rpcError('API_ID_PUBLISHED_FLOOD'); },
+        }),
+      }),
+      (error) => error.code === 'MTProto_API_ID_PUBLISHED' && error.status === 503,
     );
 
     // (6) An unexpected result class is still the generic QR failure.

@@ -327,9 +327,9 @@ export function createMtprotoPublisher({
   });
 }
 
-// Vercel-only helper: a publisher bound to resolved credentials (env override
-// or the published Telegram Desktop default), or null when an override is
-// invalid — publish jobs then defer safely instead of guessing.
+// Vercel-only helper: a publisher bound to the owner's own credentials from the
+// environment, or null when they are missing or invalid — publish jobs then defer
+// safely instead of guessing.
 export function createPublisherFromEnv({ repository, env = process.env, clientFactory } = {}) {
   let credentials;
   try {
@@ -337,6 +337,7 @@ export function createPublisherFromEnv({ repository, env = process.env, clientFa
   } catch {
     return null;
   }
+  if (!credentials) return null;
   if (!repository || typeof repository.transaction !== 'function') return null;
   const { apiId, apiHash } = credentials;
   return createMtprotoPublisher({

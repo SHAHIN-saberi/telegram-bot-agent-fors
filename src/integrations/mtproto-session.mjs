@@ -6,24 +6,20 @@ function authError(code, status = 400) {
   return new ApplicationError(code, status);
 }
 
-// Telegram Desktop's publicly published api pair (client source, not a secret).
-// It is only a fallback so the panel can start without configuration;
-// TELEGRAM_API_ID/TELEGRAM_API_HASH in the environment override it and are the
-// supported path, because Telegram's API terms require every application to use
-// its own pair and may refuse a published one (API_ID_PUBLISHED_FLOOD).
-// The hash below must stay exactly the value tdesktop ships: a different 32-hex
-// string is a different app and Telegram answers API_ID_INVALID/API_HASH_INVALID.
-const DESKTOP_API_ID = 2040;
-const DESKTOP_API_HASH = 'b18441a1ff607e10a989891a5462e627';
-
+// There is deliberately no built-in api pair. Telegram's API terms require every
+// application to use its own api_id/api_hash and forbid borrowing the pair of an
+// official client, and a pair that was posted publicly is refused with
+// API_ID_PUBLISHED_FLOOD. The previous default (Telegram Desktop's 2040) also
+// carried a wrong hash, so Telegram answered API_ID_INVALID and the QR login
+// could never start. Without TELEGRAM_API_ID/TELEGRAM_API_HASH the owner login
+// stays unconfigured and fails closed with MTProto_NOT_CONFIGURED instead of
+// authenticating as somebody else's application.
 export function resolveMtprotoCredentials(env = process.env) {
   const rawId = env.TELEGRAM_API_ID;
   const rawHash = env.TELEGRAM_API_HASH;
   const hasOverride = rawId !== undefined && rawId !== ''
     || rawHash !== undefined && rawHash !== '';
-  if (!hasOverride) {
-    return Object.freeze({ apiId: DESKTOP_API_ID, apiHash: DESKTOP_API_HASH, source: 'desktop_default' });
-  }
+  if (!hasOverride) return null;
   const apiId = Number.parseInt(String(rawId ?? ''), 10);
   const apiHash = String(rawHash ?? '');
   if (!Number.isSafeInteger(apiId) || apiId < 1 || apiId > 2_000_000_000
@@ -84,8 +80,8 @@ function mapPhaseError(error, phase) {
     if (['API_ID_INVALID', 'API_HASH_INVALID'].includes(message)) {
       return authError('MTProto_API_CREDENTIALS_INVALID', 503);
     }
-    // "This API id was published somewhere, you can't use it now": the built-in
-    // Desktop pair is the usual victim, and only an own pair can replace it.
+    // "This API id was published somewhere, you can't use it now": a pair that was
+    // posted publicly is refused, so the owner needs an unpublished one.
     if (message === 'API_ID_PUBLISHED_FLOOD') {
       return authError('MTProto_API_ID_PUBLISHED', 503);
     }

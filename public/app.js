@@ -48,6 +48,8 @@ const errorText = new Map([
   ['REQUEST_TOO_LARGE', 'درخواست از اندازهٔ مجاز بزرگ‌تر است.'],
   ['JSON_REQUIRED', 'درخواست معتبر نیست؛ صفحه را بازخوانی کنید.'],
   ['INTERNAL_ERROR', 'خطای داخلی رخ داد. اطلاعات محرمانه در پاسخ نمایش داده نمی‌شود.'],
+  ['UPSTREAM_TIMEOUT', 'پاسخ سرور بیش از حد طول کشید؛ کمی بعد دوباره تلاش کنید.'],
+  ['PLATFORM_UNAVAILABLE', 'سرویس موقتاً در دسترس نیست؛ کمی بعد دوباره تلاش کنید.'],
   ['BOT_NOT_CONFIGURED', 'اتصال بات هنوز برقرار نیست؛ ابتدا توکن را ذخیره کنید.'],
   ['CHAT_NOT_KNOWN', 'این چت هنوز از سمت بات دیده نشده است؛ ابتدا پیامی در چت برای بات بفرستید.'],
   ['DESTINATION_STORAGE_UNAVAILABLE', 'ذخیرهٔ مقصد در دسترس نیست؛ کمی بعد تلاش کنید.'],
@@ -154,7 +156,12 @@ async function api(path, { method = 'GET', body, headers = {}, csrf = true } = {
     payload = {};
   }
   if (!response.ok) {
-    const code = typeof payload.error === 'string' ? payload.error : 'INTERNAL_ERROR';
+    // A platform timeout or gateway page carries no JSON body; say so instead of
+    // reporting every one of them as an internal error.
+    const code = typeof payload.error === 'string' ? payload.error
+      : response.status === 504 ? 'UPSTREAM_TIMEOUT'
+        : (response.status === 502 || response.status === 503) ? 'PLATFORM_UNAVAILABLE'
+          : 'INTERNAL_ERROR';
     throw Object.assign(new Error(code), { code, status: response.status });
   }
   return payload;

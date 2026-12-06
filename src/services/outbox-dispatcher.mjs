@@ -1,20 +1,58 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { ApplicationError } from '../domain/errors.mjs';
 import { TelegramBotApiError } from '../integrations/telegram-bot-api.mjs';
 import { normalizePositiveTelegramId, normalizeTelegramChatId } from '../domain/telegram-updates.mjs';
+import { resolveModerationDestination, resolvePublishDestination } from '../domain/destination-config.mjs';
+import { FLOW_TEXTS } from '../domain/user-flow.mjs';
 
 const MAX_ATTEMPTS = 8;
 const BLOCKED_PUBLISH_DELAY_MS = 5 * 60 * 1000;
 const BOT_NOT_CONFIGURED_DELAY_MS = 60 * 1000;
+const PUBLIC_USERNAME = /^[A-Za-z0-9_]{5,32}$/;
 
-function decisionButtons(submissionId, userId) {
+function profileRow(userId, username = null) {
+  const row = [{ text: '👤 پروفایل فرستنده', url: `tg://user?id=${normalizePositiveTelegramId(userId)}` }];
+  // A tg:// mention stops working when the sender forbids links to their account, so a
+  // public profile link is offered as well whenever the sender has a username.
+  if (typeof username === 'string' && PUBLIC_USERNAME.test(username)) {
+    row.push({ text: '🔗 لینک عمومی', url: `https://t.me/${username}` });
+  }
+  return row;
+}
+
+function decisionButtons(submissionId, userId, username = null) {
   return [
     [
-      { text: '✓ تأیید و انتشار', callbackData: `d:approve:${submissionId}` },
+      { text: '✓ تأیید و ارسال به کانال', callbackData: `d:approve:${submissionId}` },
       { text: '✗ رد', callbackData: `d:reject:${submissionId}` },
     ],
-    [{ text: 'پروفایل فرستنده', url: `tg://user?id=${normalizePositiveTelegramId(userId)}` }],
+    profileRow(userId, username),
   ];
+}
+
+/** After a decision the same row shows the verdict; pressing it answers "already decided". */
+function verdictButtons(submissionId, userId, username, decision, published) {
+  const text = published ? '✅ منتشر شد' : decision === 'approve' ? '✅ تأیید شد' : '❌ رد شد';
+  return [
+    [{ text, callbackData: `d:${decision === 'approve' ? 'approve' : 'reject'}:${submissionId}` }],
+    profileRow(userId, username),
+  ];
+}
+
+function buildCaseCard(submission) {
+  const kind = submission.mediaGroupId ? 'آلبوم چندرسانه‌ای' : (submission.contentKind ?? 'محتوا');
+  return `📋 پرونده #${submission.publicCaseNumber}\nنوع: ${kind}`;
+}
+
+/**
+ * The decision keyboard of a single message sits on the copied message itself, so the
+ * card id equals the first staging message id. Albums and `/publish` replies get a
+ * separate card message instead.
+ */
+function isAttachedCard(submission) {
+  const first = submission.stagingMessageIds?.[0];
+  return first !== undefined && first !== null
+    && String(submission.stagingCardMessageId) === String(first);
 }
 
 function validatePayload(payload, requiredKeys) {
@@ -45,6 +83,16 @@ function isUneditableMessage(error) {
     && ['message_uneditable', 'message_delete_invalid'].includes(error.reason);
 }
 
+function isAmbiguousTransport(error) {
+  return error instanceof TelegramBotApiError
+    && (['TELEGRAM_TIMEOUT', 'TELEGRAM_UNAVAILABLE'].includes(error.code) || error.status >= 500);
+}
+
+function sortMessageIds(ids) {
+  return ids.map((id) => normalizePositiveTelegramId(id))
+    .sort((a, b) => BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0);
+}
+
 /**
  * Single-writer outbox executor. Claims leased jobs, runs one handler per job and
  * records complete/defer/fail/uncertain outcomes. External effects are never retried
@@ -53,6 +101,7 @@ function isUneditableMessage(error) {
 export function createOutboxDispatcher({
   repository,
   config = {},
+  env = {},
   now = () => new Date(),
   telegramFactory = null,
   mtproto = null,
@@ -67,11 +116,37 @@ export function createOutboxDispatcher({
     throw new TypeError('mtproto must implement publish() or be null');
   }
 
+  // Publishing copies the anonymous review-group message to the channel with the bot
+  // token, which works on serverless without an Owner session. Set
+  // TELEGRAM_PUBLISH_MODE=mtproto (or config.publishMode) to require the Owner publisher.
+  const publishMode = typeof config.publishMode === 'string'
+    ? config.publishMode.trim().toLowerCase()
+    : (typeof env?.TELEGRAM_PUBLISH_MODE === 'string' ? env.TELEGRAM_PUBLISH_MODE.trim().toLowerCase() : 'bot-api');
+  const useBotApiPublish = publishMode !== 'mtproto';
+
   async function enqueue(job) {
     return repository.transaction((tx) => tx.enqueueJob({
       ...job,
       availableAt: job.availableAt ?? now().toISOString(),
     }));
+  }
+
+  async function enqueueUserNotice(userId, suffix, text) {
+    await enqueue({
+      dedupeKey: `notify:${userId}:${suffix}`,
+      jobType: 'notify',
+      payload: { chatId: userId, text },
+      priority: 30,
+    }).catch(() => {});
+  }
+
+  async function notifyReviewGroup(submission, suffix, text) {
+    await enqueue({
+      dedupeKey: `notify:${submission.stagingChatId}:${suffix}:${submission.id}`,
+      jobType: 'notify',
+      payload: { chatId: submission.stagingChatId, text },
+      priority: 30,
+    }).catch(() => {});
   }
 
   async function requireTelegram() {
@@ -86,62 +161,15 @@ export function createOutboxDispatcher({
     return factory(token);
   }
 
-  async function handleMenu(job) {
-    validatePayload(job.payload, ['userId', 'page']);
+  /**
+   * menu_send/menu_edit can only come from the removed consent/menu flow. Such a job is
+   * answered with the plain start hint; no menu message is created or edited any more.
+   */
+  async function handleLegacyMenu(job) {
+    validatePayload(job.payload, ['userId']);
     const userId = normalizePositiveTelegramId(job.payload.userId);
-    const telegram = await requireTelegram();
-    const state = await repository.transaction(async (tx) => {
-      const user = await tx.getTelegramUser(userId);
-      if (!user) return null;
-      // Jobs created before the flow change must never show the old consent prompt.
-      const effectivePage = 'main';
-      const text = user.flowState === 'active'
-        ? 'در حال ارسال پیام به crush\n\nبرای لغو ارسال /start'
-        : 'برای ارسال پیام ابتدا /start را بزنید.';
-      const buttons = [];
-
-      if (user.menuMessageId && user.menuChatId) {
-        try {
-          await telegram.editMenu({
-            chatId: user.menuChatId,
-            messageId: user.menuMessageId,
-            text,
-            buttons,
-          });
-          if (user.flowState === 'active' && ['main', 'help', 'status'].includes(effectivePage)) {
-            await tx.updateTelegramMenu({ userId, page: effectivePage, now: now() });
-          }
-          return { action: 'edited', page: effectivePage };
-        } catch (error) {
-          if (isNotModified(error)) {
-            if (user.flowState === 'active' && ['main', 'help', 'status'].includes(effectivePage)) {
-              await tx.updateTelegramMenu({ userId, page: effectivePage, now: now() });
-            }
-            return { action: 'unchanged', page: effectivePage };
-          }
-          if (!(error instanceof TelegramBotApiError) || error.status !== 400) throw error;
-          // Fall through: the stored menu message is gone, send a fresh one.
-        }
-      }
-
-      const sent = await telegram.sendMenu({
-        chatId: user.menuChatId ?? userId,
-        text,
-        buttons,
-      });
-      await tx.updateTelegramMenu({
-        userId,
-        chatId: sent.chatId,
-        messageId: sent.messageId,
-        page: user.flowState === 'active' && ['main', 'help', 'status'].includes(effectivePage)
-          ? effectivePage
-          : undefined,
-        now: now(),
-      });
-      return { action: 'sent', page: effectivePage, messageId: sent.messageId };
-    });
-    if (!state) return outcome('fail', { lastError: 'USER_NOT_FOUND', giveUp: true });
-    return outcome('complete', { result: state });
+    await enqueueUserNotice(userId, 'legacy-menu', FLOW_TEXTS.startRequired);
+    return outcome('complete', { result: { skipped: 'legacy_menu' } });
   }
 
   async function handleCallbackAnswer(job) {
@@ -179,6 +207,11 @@ export function createOutboxDispatcher({
     }
   }
 
+  /**
+   * Copy private content into the review group. A single message carries its decision
+   * keyboard and sender profile link directly; an album gets a separate card that
+   * replies to its first item. The sender is told "sent" only after this copy succeeds.
+   */
   async function handleIntakeCopy(job) {
     validatePayload(job.payload, ['intakeKey', 'userId', 'chatId', 'messageIds']);
     const intakeKey = String(job.payload.intakeKey);
@@ -188,27 +221,22 @@ export function createOutboxDispatcher({
         || job.payload.messageIds.length > 100) {
       return outcome('fail', { lastError: 'JOB_PAYLOAD_INVALID', giveUp: true });
     }
-    const messageIds = job.payload.messageIds.map((id) => normalizePositiveTelegramId(id))
-      .sort((a, b) => BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0);
+    const messageIds = sortMessageIds(job.payload.messageIds);
     const kind = typeof job.payload.kind === 'string' ? job.payload.kind.slice(0, 32) : null;
     const mediaGroupId = typeof job.payload.mediaGroupId === 'string'
       ? job.payload.mediaGroupId.slice(0, 64)
       : null;
 
-    const staging = await repository.transaction(
-      (tx) => tx.getDestinationBinding({ environment: 'staging', purpose: 'moderation' }),
-    );
+    const context = await repository.transaction(async (tx) => ({
+      staging: await resolveModerationDestination(tx, env),
+      existing: await tx.getSubmissionByIntakeKey(intakeKey),
+      user: await tx.getTelegramUser(userId),
+    }));
+    const { staging, existing, user } = context;
     if (!staging || staging.active !== true) {
-      await enqueue({
-        dedupeKey: `notify:${userId}:no-destination`,
-        jobType: 'notify',
-        payload: { chatId: userId, text: 'پذیرش محتوا فعلاً بسته است؛ مقصد بررسی در پنل تنظیم نشده است.' },
-        priority: 30,
-      }).catch(() => {});
+      await enqueueUserNotice(userId, `no-destination:${intakeKey}`, FLOW_TEXTS.intakeClosed);
       return outcome('complete', { result: { skipped: 'no_destination' } });
     }
-
-    const existing = await repository.transaction((tx) => tx.getSubmissionByIntakeKey(intakeKey));
     if (existing?.stagingCardMessageId) {
       return outcome('complete', { result: { submissionId: existing.id, duplicate: true } });
     }
@@ -223,27 +251,50 @@ export function createOutboxDispatcher({
     }
 
     const telegram = await requireTelegram();
+    const username = user?.username ?? null;
+    const single = messageIds.length === 1;
+    // The id is minted here because the decision buttons must already carry it when the
+    // message is copied.
+    const submissionId = randomUUID();
     let stagingMessageIds;
-    if (messageIds.length === 1) {
-      const copied = await telegram.copyMessage({
-        chatId: staging.chatId,
-        fromChatId: sourceChatId,
-        messageId: messageIds[0],
-      });
-      stagingMessageIds = [copied.messageId];
-    } else {
-      const copied = await telegram.copyMessages({
-        chatId: staging.chatId,
-        fromChatId: sourceChatId,
-        messageIds,
-      });
-      if (copied.length !== messageIds.length) {
-        return outcome('uncertain', { lastError: 'COPY_PARTIAL' });
+    try {
+      if (single) {
+        const copied = await telegram.copyMessage({
+          chatId: staging.chatId,
+          fromChatId: sourceChatId,
+          messageId: messageIds[0],
+          buttons: decisionButtons(submissionId, userId, username),
+        });
+        stagingMessageIds = [copied.messageId];
+      } else {
+        const copied = await telegram.copyMessages({
+          chatId: staging.chatId,
+          fromChatId: sourceChatId,
+          messageIds,
+        });
+        if (copied.length !== messageIds.length) {
+          await enqueueUserNotice(userId, `received:${intakeKey}`, FLOW_TEXTS.received);
+          return outcome('uncertain', { lastError: 'COPY_PARTIAL' });
+        }
+        stagingMessageIds = copied;
       }
-      stagingMessageIds = copied;
+    } catch (error) {
+      if (error instanceof TelegramBotApiError && error.status >= 400 && error.status < 500
+          && error.status !== 429) {
+        // Telegram rejected the copy (wrong chat, missing rights, uncopiable content):
+        // nothing reached the group, so the sender is told plainly.
+        await enqueueUserNotice(userId, `send-failed:${intakeKey}`, FLOW_TEXTS.sendFailed);
+        return outcome('fail', { lastError: error.code, giveUp: true });
+      }
+      if (isAmbiguousTransport(error)) {
+        await enqueueUserNotice(userId, `received:${intakeKey}`, FLOW_TEXTS.received);
+        return outcome('uncertain', { lastError: error.code });
+      }
+      throw error;
     }
 
     const submission = await repository.transaction((tx) => tx.insertSubmissionForIntake({
+      id: submissionId,
       intakeKey,
       sourceUserId: userId,
       sourceChatId,
@@ -254,34 +305,26 @@ export function createOutboxDispatcher({
       mediaGroupId,
     }));
     if (submission.created) {
-      await enqueue({
-        dedupeKey: `card:${submission.id}`,
-        jobType: 'moderation_card',
-        payload: { submissionId: submission.id },
-        priority: 35,
-      });
+      if (single) {
+        // Remember the copied message as the card: a decision edits its keyboard.
+        await repository.transaction((tx) => tx.setSubmissionStagingCard({
+          submissionId: submission.id,
+          cardMessageId: stagingMessageIds[0],
+          now: now(),
+        }));
+      } else {
+        await enqueue({
+          dedupeKey: `card:${submission.id}`,
+          jobType: 'moderation_card',
+          payload: { submissionId: submission.id },
+          priority: 35,
+        });
+      }
     }
+    await enqueueUserNotice(userId, `sent:${intakeKey}`, FLOW_TEXTS.sent);
     return outcome('complete', {
       result: { submissionId: submission.id, stagingMessageIds },
     });
-  }
-
-  async function buildCaseCard(submission) {
-    const user = await repository.transaction(
-      (tx) => tx.getTelegramUser(submission.sourceUserId),
-    );
-    const kindLabel = submission.contentKind ?? 'محتوا';
-    const senderLine = user?.username
-      ? `@${user.username}`
-      : String(submission.sourceUserId);
-    const numberLine = user?.publicNumber
-      ? `\nشمارهٔ داخلی: ${user.publicNumber}`
-      : '';
-    const albumLine = submission.mediaGroupId ? '\nنوع: آلبوم چندرسانه‌ای' : `\nنوع: ${kindLabel}`;
-    return `📋 پرونده #${submission.publicCaseNumber}${albumLine}\n`
-      + `فرستنده: ${senderLine} (شناسه: ${submission.sourceUserId})${numberLine}\n`
-      + `پروفایل: tg://user?id=${normalizePositiveTelegramId(submission.sourceUserId)}\n`
-      + `زمان: ${submission.createdAt}`;
   }
 
   async function handleModerationCard(job) {
@@ -296,11 +339,14 @@ export function createOutboxDispatcher({
       return outcome('complete', { result: { skipped: submission.state } });
     }
     const telegram = await requireTelegram();
-    const text = await buildCaseCard(submission);
+    const user = await repository.transaction(
+      (tx) => tx.getTelegramUser(submission.sourceUserId),
+    );
     const sent = await telegram.sendMenu({
       chatId: submission.stagingChatId,
-      text,
-      buttons: decisionButtons(submission.id, submission.sourceUserId),
+      text: buildCaseCard(submission),
+      buttons: decisionButtons(submission.id, submission.sourceUserId, user?.username ?? null),
+      replyToMessageId: submission.stagingMessageIds?.[0] ?? null,
     });
     await repository.transaction((tx) => tx.setSubmissionStagingCard({
       submissionId,
@@ -314,24 +360,39 @@ export function createOutboxDispatcher({
     validatePayload(job.payload, ['submissionId', 'decision']);
     const submissionId = String(job.payload.submissionId);
     const decision = job.payload.decision === 'approve' ? 'approve' : 'reject';
+    const published = job.payload.published === true;
     const byLabel = typeof job.payload.byLabel === 'string' ? job.payload.byLabel.slice(0, 64) : 'مدیر';
     const submission = await repository.transaction((tx) => tx.getSubmission(submissionId));
     if (!submission) return outcome('fail', { lastError: 'SUBMISSION_NOT_FOUND', giveUp: true });
     if (!submission.stagingCardMessageId) {
       return outcome('complete', { result: { skipped: 'no_card' } });
     }
-    const header = await buildCaseCard(submission);
-    const verdict = decision === 'approve'
-      ? `✅ تأیید شد توسط ${byLabel} — در صف انتشار قرار گرفت.`
-      : `❌ رد شد توسط ${byLabel}.`;
     const telegram = await requireTelegram();
+    const user = await repository.transaction(
+      (tx) => tx.getTelegramUser(submission.sourceUserId),
+    );
+    const username = user?.username ?? null;
     try {
-      await telegram.editMenu({
-        chatId: submission.stagingChatId,
-        messageId: submission.stagingCardMessageId,
-        text: `${header}\n\n${verdict}`,
-        buttons: [],
-      });
+      if (isAttachedCard(submission)) {
+        // The card is the copied content itself: only its keyboard may change.
+        await telegram.editMessageReplyMarkup({
+          chatId: submission.stagingChatId,
+          messageId: submission.stagingCardMessageId,
+          buttons: verdictButtons(submission.id, submission.sourceUserId, username, decision, published),
+        });
+      } else {
+        const verdict = published
+          ? '✅ منتشر شد.'
+          : decision === 'approve'
+            ? `✅ تأیید شد توسط ${byLabel}.`
+            : `❌ رد شد توسط ${byLabel}.`;
+        await telegram.editMenu({
+          chatId: submission.stagingChatId,
+          messageId: submission.stagingCardMessageId,
+          text: `${buildCaseCard(submission)}\n\n${verdict}`,
+          buttons: [],
+        });
+      }
     } catch (error) {
       if (isNotModified(error)) return outcome('complete', { result: { unchanged: true } });
       if (isUneditableMessage(error)) {
@@ -343,13 +404,122 @@ export function createOutboxDispatcher({
     return outcome('complete', { result: { updated: true } });
   }
 
+  /**
+   * Publish through the Bot API: copy the anonymous review-group message into the
+   * channel. The post is made by the channel itself (the bot is its admin), the sender
+   * is never referenced, and no Owner session or long-lived worker is needed.
+   */
+  async function publishWithBotApi({ submission, destination }) {
+    if (destination.chatType !== 'channel') {
+      return outcome('defer', {
+        availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
+        lastError: 'PUBLISH_BLOCKED_DESTINATION',
+        blocked: true,
+      });
+    }
+    const sourceMessageIds = Array.isArray(submission.stagingMessageIds)
+      ? sortMessageIds(submission.stagingMessageIds)
+      : [];
+    if (sourceMessageIds.length < 1) {
+      return outcome('fail', { lastError: 'PUBLISH_SOURCE_MISSING', giveUp: true });
+    }
+    const telegram = await requireTelegram();
+    let publishedIds;
+    try {
+      if (sourceMessageIds.length === 1) {
+        const copied = await telegram.copyMessage({
+          chatId: destination.chatId,
+          fromChatId: submission.stagingChatId,
+          messageId: sourceMessageIds[0],
+        });
+        publishedIds = [copied.messageId];
+      } else {
+        publishedIds = await telegram.copyMessages({
+          chatId: destination.chatId,
+          fromChatId: submission.stagingChatId,
+          messageIds: sourceMessageIds,
+        });
+        if (publishedIds.length !== sourceMessageIds.length) {
+          await repository.transaction((tx) => tx.markSubmissionPublishUncertain({
+            submissionId: submission.id, now: now(),
+          }));
+          return outcome('uncertain', { lastError: 'COPY_PARTIAL' });
+        }
+      }
+    } catch (error) {
+      if (isAmbiguousTransport(error)) {
+        // The request may have reached Telegram: never retry a publish blindly.
+        await repository.transaction((tx) => tx.markSubmissionPublishUncertain({
+          submissionId: submission.id, now: now(),
+        }));
+        return outcome('uncertain', { lastError: error.code });
+      }
+      if (error instanceof TelegramBotApiError && error.status === 429) {
+        return outcome('defer', {
+          availableAt: new Date(now().getTime() + (error.retryAfterSeconds ?? 30) * 1000),
+          lastError: 'TELEGRAM_RATE_LIMITED',
+          blocked: true,
+        });
+      }
+      if (error instanceof TelegramBotApiError
+          && ['chat_not_found', 'insufficient_rights'].includes(error.reason)) {
+        // A configuration problem the owner can fix: stay retryable and say so once.
+        await notifyReviewGroup(submission, 'publish-blocked',
+          '⚠️ انتشار انجام نشد: بات در کانال مقصد ادمین نیست یا اجازهٔ ارسال ندارد. پس از اصلاح دسترسی، انتشار دوباره خودکار تلاش می‌شود.');
+        return outcome('defer', {
+          availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
+          lastError: 'PUBLISH_BLOCKED_BOT_RIGHTS',
+          blocked: true,
+        });
+      }
+      if (error instanceof TelegramBotApiError && error.status >= 400 && error.status < 500) {
+        // Telegram rejected the request, so nothing was posted: this one is final.
+        await notifyReviewGroup(submission, 'publish-rejected',
+          '⚠️ انتشار انجام نشد: پیام در گروه بررسی پیدا نشد یا قابل کپی نیست.');
+        return outcome('fail', {
+          lastError: `PUBLISH_REJECTED_${error.reason ?? 'TELEGRAM'}`.slice(0, 200),
+          giveUp: true,
+        });
+      }
+      throw error;
+    }
+
+    try {
+      await repository.transaction((tx) => tx.markSubmissionPublished({
+        submissionId: submission.id,
+        messageIds: publishedIds,
+        sendAsPeer: 'bot-api',
+        now: now(),
+      }));
+    } catch (error) {
+      // The post is already in the channel. If the result cannot be recorded, freeze the
+      // submission for manual review instead of letting a retry post it a second time.
+      await repository.transaction((tx) => tx.markSubmissionPublishUncertain({
+        submissionId: submission.id, now: now(),
+      })).catch(() => {});
+      throw error;
+    }
+    await enqueue({
+      dedupeKey: `card:${submission.id}:published`,
+      jobType: 'card_update',
+      payload: {
+        submissionId: submission.id,
+        decision: 'approve',
+        byLabel: 'ناشر خودکار',
+        published: true,
+      },
+      priority: 35,
+    }).catch(() => {});
+    await enqueueUserNotice(submission.sourceUserId, `published:${submission.id}`, FLOW_TEXTS.published);
+    return outcome('complete', { result: { messageIds: publishedIds, via: 'bot-api' } });
+  }
+
   async function handlePublish(job) {
     validatePayload(job.payload, ['submissionId']);
     const submissionId = String(job.payload.submissionId);
     const state = await repository.transaction(async (tx) => {
       const submission = await tx.getSubmission(submissionId);
-      const destination = await tx.getDestinationBinding({ environment: 'production', purpose: 'publish' })
-        ?? await tx.getDestinationBinding({ environment: 'staging', purpose: 'publish' });
+      const destination = await resolvePublishDestination(tx, env);
       const owner = await tx.getOwnerSession();
       return { submission, destination, owner };
     });
@@ -370,21 +540,38 @@ export function createOutboxDispatcher({
         lastError: 'PUBLISH_BLOCKED_DESTINATION',
       });
     }
-    if (!owner || owner.status !== 'connected' || owner.hasSession !== true) {
-      return outcome('defer', {
-        availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
-        lastError: 'PUBLISH_BLOCKED_OWNER_SESSION',
-      });
-    }
-    if (!mtproto) {
-      return outcome('defer', {
-        availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
-        lastError: 'PUBLISH_BLOCKED_PUBLISHER',
-      });
+    if (!useBotApiPublish) {
+      if (!owner || owner.status !== 'connected' || owner.hasSession !== true) {
+        return outcome('defer', {
+          availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
+          lastError: 'PUBLISH_BLOCKED_OWNER_SESSION',
+        });
+      }
+      if (!mtproto) {
+        return outcome('defer', {
+          availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
+          lastError: 'PUBLISH_BLOCKED_PUBLISHER',
+        });
+      }
     }
 
     if (submission.state === 'approved') {
       await repository.transaction((tx) => tx.markSubmissionPublishing({ submissionId, now: now() }));
+    }
+
+    if (useBotApiPublish) {
+      try {
+        return await publishWithBotApi({ submission, destination });
+      } catch (error) {
+        if (error instanceof ApplicationError && error.code === 'BOT_NOT_CONFIGURED') {
+          return outcome('defer', {
+            availableAt: new Date(now().getTime() + BOT_NOT_CONFIGURED_DELAY_MS),
+            lastError: 'BOT_NOT_CONFIGURED',
+            blocked: true,
+          });
+        }
+        throw error;
+      }
     }
 
     try {
@@ -412,15 +599,7 @@ export function createOutboxDispatcher({
         },
         priority: 35,
       }).catch(() => {});
-      await enqueue({
-        dedupeKey: `notify:${submission.sourceUserId}:published`,
-        jobType: 'notify',
-        payload: {
-          chatId: submission.sourceUserId,
-          text: `پرونده #${submission.publicCaseNumber} شما با موفقیت منتشر شد.`,
-        },
-        priority: 30,
-      }).catch(() => {});
+      await enqueueUserNotice(submission.sourceUserId, `published:${submissionId}`, FLOW_TEXTS.published);
       return outcome('complete', { result: published });
     } catch (error) {
       if (error instanceof ApplicationError && error.code === 'PUBLISH_UNCERTAIN') {
@@ -452,10 +631,9 @@ export function createOutboxDispatcher({
     const chatId = normalizeTelegramChatId(job.payload.chatId);
     const messageId = normalizePositiveTelegramId(job.payload.messageId);
     const requestChatId = normalizeTelegramChatId(job.payload.requestChatId);
-    const binding = await repository.transaction(async (tx) => (
-      await tx.getDestinationBinding({ environment: 'production', purpose: 'publish' })
-      ?? await tx.getDestinationBinding({ environment: 'staging', purpose: 'publish' })
-    ));
+    const binding = await repository.transaction(
+      (tx) => resolvePublishDestination(tx, env),
+    );
     if (!binding || String(binding.chatId) !== chatId) {
       return outcome('fail', { lastError: 'DELETE_TARGET_INVALID', giveUp: true });
     }
@@ -487,8 +665,8 @@ export function createOutboxDispatcher({
   }
 
   const handlers = Object.freeze({
-    menu_send: handleMenu,
-    menu_edit: handleMenu,
+    menu_send: handleLegacyMenu,
+    menu_edit: handleLegacyMenu,
     callback_answer: handleCallbackAnswer,
     notify: handleNotify,
     intake_copy: handleIntakeCopy,

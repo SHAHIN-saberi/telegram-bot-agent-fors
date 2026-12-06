@@ -73,6 +73,7 @@ export default async function cronDrainHandler(req, res) {
       repository,
       telegramFactory,
       mtproto: createPublisherFromEnv({ repository, env: process.env }),
+      env: process.env,
       config: {},
     });
     const summary = await dispatcher.drain({

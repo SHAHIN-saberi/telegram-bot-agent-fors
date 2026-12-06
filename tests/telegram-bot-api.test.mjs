@@ -148,3 +148,47 @@ test('copy methods parse Telegram MessageId objects and profile buttons are boun
   assert.deepEqual(calls[2].body.reply_markup.inline_keyboard[0][0], { text: 'profile', url: 'tg://user?id=456' });
   await assert.rejects(api.sendMenu({ chatId: '123', text: 'bad', buttons: [[{ text: 'x', url: 'https://evil.example' }]] }), { code: 'KEYBOARD_INVALID' });
 });
+
+test('decision keyboards, replies and public profile links travel as bounded Bot API payloads', async () => {
+  const calls = [];
+  const api = new TelegramBotApi({ token: TOKEN, fetchImpl: async (url, options) => {
+    const method = new URL(url).pathname.split('/').pop();
+    calls.push({ method, body: JSON.parse(options.body) });
+    const result = method === 'copyMessage' ? { message_id: 9 }
+      : method === 'editMessageReplyMarkup' ? { message_id: 9, chat: { id: 123 } }
+        : { message_id: 12, chat: { id: 123 } };
+    return jsonResponse({ ok: true, result });
+  } });
+  const buttons = [
+    [{ text: '✓ تأیید و ارسال به کانال', callbackData: 'd:approve:11111111-1111-4111-8111-111111111111' }],
+    [
+      { text: '👤 پروفایل فرستنده', url: 'tg://user?id=456' },
+      { text: '🔗 لینک عمومی', url: 'https://t.me/alice' },
+    ],
+  ];
+  await api.copyMessage({ chatId: '123', fromChatId: '456', messageId: '1', buttons });
+  await api.sendMenu({ chatId: '123', text: 'card', buttons, replyToMessageId: '31' });
+  await api.editMessageReplyMarkup({ chatId: '123', messageId: '9', buttons });
+  assert.deepEqual(calls.map((call) => call.method), ['copyMessage', 'sendMessage', 'editMessageReplyMarkup']);
+  assert.deepEqual(calls[0].body.reply_markup.inline_keyboard[1][1], {
+    text: '🔗 لینک عمومی', url: 'https://t.me/alice',
+  });
+  assert.equal(calls[1].body.reply_to_message_id, 31);
+  assert.equal(calls[2].body.message_id, 9);
+  assert.deepEqual(calls[2].body.reply_markup.inline_keyboard[0][0], {
+    text: '✓ تأیید و ارسال به کانال', callback_data: 'd:approve:11111111-1111-4111-8111-111111111111',
+  });
+  for (const url of [
+    'https://t.me/evil.example/path',
+    'https://telegram.me/alice',
+    'tg://user?id=0',
+    'https://t.me/al',
+    'https://t.me/@alice',
+  ]) {
+    await assert.rejects(
+      api.sendMenu({ chatId: '123', text: 'bad', buttons: [[{ text: 'x', url }]] }),
+      { code: 'KEYBOARD_INVALID' },
+      url,
+    );
+  }
+});

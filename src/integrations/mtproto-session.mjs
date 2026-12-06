@@ -95,21 +95,57 @@ function defaultClientFactory(credentials) {
   });
 }
 
-async function disconnectQuietly(client) {
+// A serverless invocation must answer in seconds, so every socket step is bounded.
+// GramJS has no usable connect timeout of its own and a request sent on a sender
+// whose loops never started never settles.
+export const MTPROTO_TIMEOUTS = Object.freeze({
+  connectMs: 8_000,
+  invokeMs: 8_000,
+  disconnectMs: 2_000,
+});
+
+/**
+ * Await `promise` for at most `ms`. On timeout reject with `code`; the abandoned
+ * promise keeps a handler so a late rejection cannot crash the process.
+ */
+export async function settleWithin(promise, ms, code, status = 502) {
+  const guarded = Promise.resolve(promise);
+  guarded.catch(() => {});
+  let timer = null;
   try {
-    if (client && typeof client.disconnect === 'function') await client.disconnect();
+    return await Promise.race([
+      guarded,
+      new Promise((_, reject) => {
+        // Not unref'd: the timer is the only thing that can end a step whose
+        // socket promise never settles, so it must keep the loop alive.
+        timer = setTimeout(() => reject(authError(code, status)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function disconnectQuietly(client, timeouts = MTPROTO_TIMEOUTS) {
+  try {
+    if (client && typeof client.disconnect === 'function') {
+      await settleWithin(client.disconnect(), timeouts.disconnectMs, 'MTProto_DISCONNECT_TIMEOUT');
+    }
   } catch {
-    // Best effort: a dead socket must never mask the real outcome.
+    // Best effort: a dead socket must never mask the real outcome, and a socket
+    // that refuses to close must never hold the request open.
   }
 }
 
 /**
- * Build a fresh client and open its socket. GramJS invoke() throws
- * "Cannot send requests while disconnected" without connect(), and a serverless
- * egress path can reject the WebSocket transport, so the default is WSS with one
- * automatic retry over plain TCP. `transport` pins a single transport when set.
+ * Build a fresh client and open its socket. GramJS needs connect() before
+ * invoke(), but `connect()` resolves with `false` (instead of throwing) once every
+ * transport attempt failed, and invoke() on such a client hangs forever. Both the
+ * return value and `client.connected` are therefore checked, and the step is
+ * bounded. A serverless egress path can reject one port, so the default is 443
+ * first with one automatic retry on port 80. `transport` pins a single one.
  */
-async function createAndConnect({ factory, sessionString, transport = 'auto' }) {
+async function createAndConnect({ factory, sessionString, transport = 'auto', timeouts = MTPROTO_TIMEOUTS }) {
   const useWssAttempts = transport === 'tcp' ? [false] : transport === 'wss' ? [true] : [true, false];
   let lastError = null;
   for (const useWss of useWssAttempts) {
@@ -121,19 +157,31 @@ async function createAndConnect({ factory, sessionString, transport = 'auto' }) 
       throw mapPhaseError(error, 'client');
     }
     try {
-      await client.connect?.();
+      const connected = await settleWithin(
+        client.connect?.(), timeouts.connectMs, 'MTProto_CONNECT_FAILED',
+      );
+      if (connected === false || client.connected !== true) {
+        throw authError('MTProto_CONNECT_FAILED', 502);
+      }
       return client;
     } catch (error) {
       lastError = error;
-      logSafeFailure('owner_qr_connect_failed', useWss ? 'wss' : 'tcp', error);
-      await disconnectQuietly(client);
+      // On Node, GramJS' "WSS" switch only moves the same TCP transport to port 443.
+      logSafeFailure('owner_qr_connect_failed', useWss ? 'port443' : 'port80', error);
+      await disconnectQuietly(client, timeouts);
     }
   }
   throw mapPhaseError(lastError, 'connect');
 }
 
 function savedSessionString(client) {
-  const sessionString = typeof client?.session?.save === 'function' ? client.session.save() : null;
+  let sessionString = null;
+  try {
+    sessionString = typeof client?.session?.save === 'function' ? client.session.save() : null;
+  } catch (error) {
+    logSafeFailure('owner_qr_session_failed', 'session', error);
+    throw authError('OWNER_QR_FAILED', 502);
+  }
   if (typeof sessionString !== 'string' || sessionString.length < 1) {
     throw authError('OWNER_QR_FAILED', 502);
   }
@@ -167,14 +215,18 @@ async function loadApi() {
   }
 }
 
-async function exportLoginToken(client, credentials) {
+async function exportLoginToken(client, credentials, timeouts = MTPROTO_TIMEOUTS) {
   const Api = await loadApi();
   try {
-    return await client.invoke(new Api.auth.ExportLoginToken({
-      apiId: credentials.apiId,
-      apiHash: credentials.apiHash,
-      exceptIds: [],
-    }));
+    return await settleWithin(
+      client.invoke(new Api.auth.ExportLoginToken({
+        apiId: credentials.apiId,
+        apiHash: credentials.apiHash,
+        exceptIds: [],
+      })),
+      timeouts.invokeMs,
+      'MTProto_RPC_FAILED',
+    );
   } catch (error) {
     if (error instanceof ApplicationError) throw error;
     logSafeFailure('owner_qr_invoke_failed', 'invoke', error);
@@ -193,16 +245,16 @@ async function exportLoginToken(client, credentials) {
  * rotates and polls until auth.loginTokenSuccess arrives.
  */
 export async function requestQrLogin({
-  apiId, apiHash, sessionString = '', clientFactory, transport = 'auto',
+  apiId, apiHash, sessionString = '', clientFactory, transport = 'auto', timeouts = MTPROTO_TIMEOUTS,
 } = {}) {
   const credentials = assertApiCredentials({ apiId, apiHash });
   const factory = clientFactory ?? defaultClientFactory(credentials);
-  const client = await createAndConnect({ factory, sessionString, transport });
+  const client = await createAndConnect({ factory, sessionString, transport, timeouts });
   try {
-    const result = await exportLoginToken(client, credentials);
-    return interpretExportResult(result, client);
+    const result = await exportLoginToken(client, credentials, timeouts);
+    return await interpretExportResult(result, client, timeouts);
   } finally {
-    await disconnectQuietly(client);
+    await disconnectQuietly(client, timeouts);
   }
 }
 
@@ -210,19 +262,19 @@ export async function requestQrLogin({
 //   { status: 'qr', token, expiresAt, sessionString }  — not scanned yet (token may rotate)
 //   { status: 'connected', ownerUserId, sessionString } — scan confirmed
 export async function pollQrLogin({
-  apiId, apiHash, sessionString, clientFactory, transport = 'auto',
+  apiId, apiHash, sessionString, clientFactory, transport = 'auto', timeouts = MTPROTO_TIMEOUTS,
 } = {}) {
   if (typeof sessionString !== 'string' || sessionString.length < 1) {
     throw authError('OWNER_LOGIN_EXPIRED', 409);
   }
   const credentials = assertApiCredentials({ apiId, apiHash });
   const factory = clientFactory ?? defaultClientFactory(credentials);
-  const client = await createAndConnect({ factory, sessionString, transport });
+  const client = await createAndConnect({ factory, sessionString, transport, timeouts });
   try {
-    const result = await exportLoginToken(client, credentials);
-    return interpretExportResult(result, client);
+    const result = await exportLoginToken(client, credentials, timeouts);
+    return await interpretExportResult(result, client, timeouts);
   } finally {
-    await disconnectQuietly(client);
+    await disconnectQuietly(client, timeouts);
   }
 }
 
@@ -236,8 +288,8 @@ export function mtprotoUserId(value) {
   return text;
 }
 
-async function interpretExportResult(result, client) {
-  const { Api } = await import('telegram/tl/index.js');
+async function interpretExportResult(result, client, timeouts = MTPROTO_TIMEOUTS) {
+  const Api = await loadApi();
   const className = result?.className;
 
   if (className === 'auth.LoginTokenSuccess'
@@ -258,9 +310,15 @@ async function interpretExportResult(result, client) {
     const dcId = result.dcId;
     const migrateToken = result.token;
     try {
-      if (typeof client._switchDC === 'function') await client._switchDC(dcId);
-      const imported = await client.invoke(new Api.auth.ImportLoginToken({ token: migrateToken }));
-      return interpretExportResult(imported, client);
+      if (typeof client._switchDC === 'function') {
+        await settleWithin(client._switchDC(dcId), timeouts.connectMs, 'MTProto_CONNECT_FAILED');
+      }
+      const imported = await settleWithin(
+        client.invoke(new Api.auth.ImportLoginToken({ token: migrateToken })),
+        timeouts.invokeMs,
+        'MTProto_RPC_FAILED',
+      );
+      return interpretExportResult(imported, client, timeouts);
     } catch (error) {
       if (error instanceof ApplicationError) throw error;
       logSafeFailure('owner_qr_invoke_failed', 'invoke', error);
@@ -296,9 +354,13 @@ export async function revokeOwnerSession({ apiId, apiHash, sessionString, client
   }
   try {
     // LogOut is an RPC like any other: it needs an open socket first.
-    await client.connect?.();
-    const { Api } = await import('telegram/tl/index.js');
-    await client.invoke(new Api.auth.LogOut({}));
+    await settleWithin(client.connect?.(), MTPROTO_TIMEOUTS.connectMs, 'MTProto_CONNECT_FAILED');
+    const Api = await loadApi();
+    await settleWithin(
+      client.invoke(new Api.auth.LogOut({})),
+      MTPROTO_TIMEOUTS.invokeMs,
+      'MTProto_RPC_FAILED',
+    );
     return true;
   } catch {
     return false;
@@ -322,8 +384,11 @@ export async function loadGramJs() {
 
 export async function createGramJsClient({ apiId, apiHash, sessionString = '', useWss = true }) {
   const { TelegramClient, StringSession } = await loadGramJs();
+  // One attempt per transport: the caller bounds the whole step and retries on the
+  // other port. GramJS' own retries (default: unlimited) would outlive the request.
   const client = new TelegramClient(new StringSession(sessionString), apiId, apiHash, {
-    connectionRetries: 3,
+    connectionRetries: 1,
+    retryDelay: 0,
     useWSS: useWss,
     autoReconnect: false,
   });

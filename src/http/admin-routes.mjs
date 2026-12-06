@@ -94,6 +94,38 @@ async function qrDataUrl(token) {
   }
 }
 
+/**
+ * Structural facts only — never messages, headers, tokens or session data — so the
+ * function log can show which route failed and how without leaking anything.
+ */
+function logRequestFailure(route, method, error) {
+  try {
+    console.error(JSON.stringify({
+      event: 'admin_request_failed',
+      route,
+      method,
+      name: typeof error?.name === 'string' ? error.name.slice(0, 64) : 'Error',
+      code: typeof error?.code === 'string' || typeof error?.code === 'number'
+        ? String(error.code).slice(0, 64) : null,
+    }));
+  } catch {
+    // Logging must never change the outcome.
+  }
+}
+
+/**
+ * The Owner login is a chain of network and crypto steps. Anything unexpected in it
+ * becomes one explicit code the panel can explain, never a bare INTERNAL_ERROR.
+ */
+async function ownerLoginStep(step) {
+  try {
+    return await step();
+  } catch (error) {
+    if (error instanceof ApplicationError) throw error;
+    throw new ApplicationError('OWNER_LOGIN_FAILED', 502);
+  }
+}
+
 function parseLimit(value, fallback = 50) {
   const parsed = Number.parseInt(value ?? '', 10);
   if (!Number.isSafeInteger(parsed)) return fallback;
@@ -322,7 +354,7 @@ export function createAdminHandler({
       const loginCookieMaxAge = Math.floor((loginStateCodec?.ttlMs ?? 600_000) / 1000);
       if (route === '/owner-session/qr/start') {
         if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
-        const result = await service.startQrLogin();
+        const result = await ownerLoginStep(() => service.startQrLogin());
         if (result.status === 'connected') {
           send(res, 200, {
             ok: true,
@@ -330,14 +362,13 @@ export function createAdminHandler({
           }, { 'set-cookie': clearLoginCookie });
           return;
         }
-        const image = await qrDataUrl(result.state.token);
+        const image = await ownerLoginStep(() => qrDataUrl(result.state.token));
+        const sealed = await ownerLoginStep(() => loginStateCodec.encode(result.state));
         send(res, 200, {
           ok: true,
           login: { status: 'qr', qrDataUrl: image, expiresAt: result.state.expiresAt },
         }, {
-          'set-cookie': ownerLoginCookieHeader(
-            config, loginStateCodec.encode(result.state), loginCookieMaxAge,
-          ),
+          'set-cookie': ownerLoginCookieHeader(config, sealed, loginCookieMaxAge),
         });
         return;
       }
@@ -345,7 +376,7 @@ export function createAdminHandler({
         if (!loginStateCodec) throw new ApplicationError('OWNER_LOGIN_UNAVAILABLE', 503);
         const state = loginStateCodec.decode(readCookieValue(req, OWNER_LOGIN_COOKIE));
         if (!state) throw new ApplicationError('OWNER_LOGIN_EXPIRED', 409);
-        const result = await service.pollQrLogin(state);
+        const result = await ownerLoginStep(() => service.pollQrLogin(state));
         if (result.status === 'connected') {
           send(res, 200, {
             ok: true,
@@ -354,7 +385,9 @@ export function createAdminHandler({
           return;
         }
         // Waiting: refresh the sealed cookie (the token may have rotated).
-        const image = result.tokenRotated ? await qrDataUrl(result.state.token) : null;
+        const image = result.tokenRotated
+          ? await ownerLoginStep(() => qrDataUrl(result.state.token)) : null;
+        const sealed = await ownerLoginStep(() => loginStateCodec.encode(result.state));
         send(res, 200, {
           ok: true,
           login: {
@@ -363,9 +396,7 @@ export function createAdminHandler({
             expiresAt: result.state.expiresAt,
           },
         }, {
-          'set-cookie': ownerLoginCookieHeader(
-            config, loginStateCodec.encode(result.state), loginCookieMaxAge,
-          ),
+          'set-cookie': ownerLoginCookieHeader(config, sealed, loginCookieMaxAge),
         });
         return;
       }
@@ -374,7 +405,7 @@ export function createAdminHandler({
         return;
       }
       if (route === '/owner-session/disconnect') {
-        const result = await service.revokeAndDisconnect();
+        const result = await ownerLoginStep(() => service.revokeAndDisconnect());
         send(res, 200, { ok: true, ...result }, { 'set-cookie': clearLoginCookie });
         return;
       }
@@ -432,6 +463,7 @@ export function createAdminHandler({
           repository,
           telegramFactory,
           mtproto: createPublisherFromEnv({ repository, env }),
+          env,
           config: {},
         });
         const summary = await dispatcher.drain({ limit: 20, maxMs: 8_000 });
@@ -466,9 +498,13 @@ export function createAdminHandler({
       send(res, 404, { error: 'NOT_FOUND' });
     } catch (requestError) {
       req.resume?.();
+      logRequestFailure(route, method, requestError);
       const status = requestError instanceof ApplicationError ? requestError.status : 500;
       const code = requestError instanceof ApplicationError ? requestError.code : 'INTERNAL_ERROR';
-      send(res, status, { error: /^[A-Z0-9_]{1,80}$/.test(code) ? code : 'INTERNAL_ERROR' });
+      // Error codes are identifiers such as MTProto_CONNECT_FAILED: letters, digits and
+      // underscores only. The previous uppercase-only pattern silently replaced every
+      // mixed-case code with INTERNAL_ERROR, so the panel could never explain them.
+      send(res, status, { error: /^[A-Za-z0-9_]{1,80}$/.test(code) ? code : 'INTERNAL_ERROR' });
     }
   };
 }

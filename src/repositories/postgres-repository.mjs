@@ -945,6 +945,9 @@ class PostgresTransaction {
     const stagingChatId = normalizeTelegramChatId(record?.stagingChatId);
     const sourceMessageIds = requireMessageIdList(record?.sourceMessageIds);
     const stagingMessageIds = requireMessageIdList(record?.stagingMessageIds);
+    // An explicit id lets the caller put decision buttons on the copied message before
+    // the row exists; the callback payload must already carry the submission id.
+    const explicitId = record?.id === null || record?.id === undefined ? null : requireAdminId(record.id);
     if (record.contentKind !== null && record.contentKind !== undefined
         && (typeof record.contentKind !== 'string' || record.contentKind.length > 32)) {
       throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
@@ -955,9 +958,10 @@ class PostgresTransaction {
     }
     const inserted = await this.#query(`
       insert into app_private.submissions
-        (intake_key, public_case_number, source_user_id, source_chat_id, source_message_ids,
+        (id, intake_key, public_case_number, source_user_id, source_chat_id, source_message_ids,
          staging_chat_id, staging_message_ids, content_kind, media_group_id, state, version)
       values (
+        coalesce($9::uuid, gen_random_uuid()),
         $1, nextval('app_private.public_case_number_seq'), $2::bigint, $3::bigint, $4::bigint[],
         $5::bigint, $6::bigint[], $7, $8, 'pending_review', 0
       )
@@ -966,6 +970,7 @@ class PostgresTransaction {
     `, [
       intakeKey, sourceUserId, sourceChatId, sourceMessageIds,
       stagingChatId, stagingMessageIds, record.contentKind ?? null, record.mediaGroupId ?? null,
+      explicitId,
     ]);
     if (inserted.rowCount === 1) {
       return Object.freeze({ ...mapSubmissionRow(inserted.rows[0]), created: true });

@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
 import { ApplicationError } from '../domain/errors.mjs';
 import { buildPublishCommand, PUBLISH_UNCERTAIN } from '../domain/publish-policy.mjs';
-import { createGramJsClient, resolveMtprotoCredentials, mtprotoUserId } from './mtproto-session.mjs';
+import {
+  MTPROTO_TIMEOUTS,
+  createGramJsClient,
+  mtprotoUserId,
+  resolveMtprotoCredentials,
+  settleWithin,
+} from './mtproto-session.mjs';
 
 function publishError(code, status = 502) {
   return new ApplicationError(code, status);
@@ -162,8 +168,14 @@ export function createMtprotoPublisher({
           throw error instanceof ApplicationError ? error : publishError('MTProto_CLIENT_UNAVAILABLE', 503);
         }
         try {
-          // GramJS invoke() requires an open socket (same as the QR login steps).
-          await client.connect?.();
+          // GramJS invoke() requires an open socket (same as the QR login steps), and
+          // connect() resolves `false` — rather than throwing — when it never got one.
+          const connected = await settleWithin(
+            client.connect?.(), MTPROTO_TIMEOUTS.connectMs, 'MTProto_CONNECT_FAILED',
+          );
+          if (connected === false || client.connected !== true) {
+            throw new ApplicationError('MTProto_CONNECT_FAILED', 502);
+          }
         } catch (error) {
           try {
             await client.disconnect?.();

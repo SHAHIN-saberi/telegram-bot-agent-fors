@@ -831,3 +831,90 @@ test('GramJS long user IDs are accepted without loss of precision', () => {
   assert.equal(mtprotoUserId(Number.MAX_SAFE_INTEGER + 1), null);
   assert.equal(mtprotoUserId({ toString: () => 'NaN' }), null);
 });
+
+test('a client that never really connected or never answers fails fast with its own code', async () => {
+  const originalError = console.error;
+  console.error = () => {};
+  const timeouts = { connectMs: 40, invokeMs: 40, disconnectMs: 40 };
+  try {
+    // GramJS resolves connect() with `false` after its retries instead of throwing,
+    // and invoke() on such a client never settles: the step must be treated as failed.
+    let invoked = 0;
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID,
+        apiHash: API_HASH,
+        timeouts,
+        clientFactory: async () => createFakeClient({
+          async connect() { return false; },
+          async invoke() { invoked += 1; return loginToken('never'); },
+        }),
+      }),
+      (error) => error.code === 'MTProto_CONNECT_FAILED' && error.status === 502,
+    );
+    assert.equal(invoked, 0, 'a client that is not connected must never be asked to invoke');
+
+    // A client that resolves connect() but reports itself disconnected is the same failure.
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID,
+        apiHash: API_HASH,
+        timeouts,
+        clientFactory: async () => createFakeClient({
+          async connect() { return undefined; },
+          async invoke() { invoked += 1; return loginToken('never'); },
+        }),
+      }),
+      (error) => error.code === 'MTProto_CONNECT_FAILED' && error.status === 502,
+    );
+    assert.equal(invoked, 0);
+
+    // A socket that neither connects nor fails must not hold the request open.
+    const startedAt = Date.now();
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID,
+        apiHash: API_HASH,
+        transport: 'wss',
+        timeouts,
+        clientFactory: async () => createFakeClient({
+          async connect() { await new Promise(() => {}); },
+          async disconnect() { await new Promise(() => {}); },
+        }),
+      }),
+      (error) => error.code === 'MTProto_CONNECT_FAILED' && error.status === 502,
+    );
+    assert.ok(Date.now() - startedAt < 2_000, 'the bounded step must answer in milliseconds');
+
+    // An RPC that never answers is a bounded RPC failure, not a hung request.
+    await assert.rejects(
+      () => requestQrLogin({
+        apiId: API_ID,
+        apiHash: API_HASH,
+        timeouts,
+        clientFactory: async () => createFakeClient({
+          async invoke() { await new Promise(() => {}); },
+        }),
+      }),
+      (error) => error.code === 'MTProto_RPC_FAILED' && error.status === 502,
+    );
+
+    // The same rule protects the publisher's Owner connection.
+    const publisher = createMtprotoPublisher({
+      apiId: API_ID,
+      apiHash: API_HASH,
+      sessionLoader: async () => ({ status: 'connected', ownerUserId: OWNER_ID, sessionString: 'session' }),
+      clientFactory: async () => createFakeClient({ async connect() { return false; } }),
+    });
+    await assert.rejects(
+      () => publisher.publish({
+        submission: { id: 's1', stagingMessageIds: ['1'], stagingChatId: '-1001' },
+        destination: { chatId: '-1002', chatType: 'channel', mtprotoPeerId: '123' },
+        sendAsPeerId: '123',
+      }),
+      (error) => error.code === 'MTProto_CONNECT_FAILED',
+    );
+  } finally {
+    console.error = originalError;
+  }
+});

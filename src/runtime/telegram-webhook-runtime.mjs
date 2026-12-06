@@ -6,9 +6,12 @@ import { PostgresRepository, createPostgresPoolFromEnvironment } from '../reposi
 import { isValidTelegramWebhookSecret } from '../security/webhook-secret.mjs';
 import { processTelegramUpdate } from '../services/update-router.mjs';
 import { createOutboxDispatcher } from '../services/outbox-dispatcher.mjs';
+import { resolveGroupAdminAssertion } from '../services/decision-actor.mjs';
 
 const INLINE_DRAIN_LIMIT = 8;
 const INLINE_DRAIN_MAX_MS = 4_000;
+const INLINE_DELAY_MARGIN_MS = 250;
+const INLINE_MAX_DELAY_MS = 5_000;
 const HEALTH_CACHE_MS = 30_000;
 
 function loadRateLimitSecret(env) {
@@ -17,6 +20,24 @@ function loadRateLimitSecret(env) {
     throw new ApplicationError('UPDATE_ROUTER_CONFIGURATION_INVALID', 503);
   }
   return secret;
+}
+
+/**
+ * How long the inline relay should wait before a second drain. Album collectors are the
+ * only jobs scheduled into the future (a short quiet window so every item of an album
+ * arrives first); without this wait they would sit in the queue until the daily cron.
+ */
+export function delayedDrainWaitMs(jobs, nowMs = Date.now()) {
+  let waitMs = 0;
+  for (const job of jobs ?? []) {
+    if (typeof job?.availableAt !== 'string') continue;
+    const availableAt = Date.parse(job.availableAt);
+    if (!Number.isFinite(availableAt)) continue;
+    const delta = availableAt - nowMs;
+    if (delta > 0) waitMs = Math.max(waitMs, delta);
+  }
+  if (waitMs === 0) return 0;
+  return Math.min(waitMs + INLINE_DELAY_MARGIN_MS, INLINE_MAX_DELAY_MS);
 }
 
 /**
@@ -86,9 +107,10 @@ export async function createTelegramWebhookRuntime(env = process.env) {
   const dispatcher = createOutboxDispatcher({
     repository,
     config: { rateLimitSecret },
+    env,
     telegramFactory,
-    // Publish jobs need the persistent MTProto worker; the inline relay never owns
-    // an Owner session and must not claim them.
+    // The inline relay never owns an Owner session. Publishing runs through the Bot API
+    // (bot as channel admin); TELEGRAM_PUBLISH_MODE=mtproto defers to the daily cron.
     mtproto: null,
   });
   let handler;
@@ -96,17 +118,29 @@ export async function createTelegramWebhookRuntime(env = process.env) {
     handler = createTelegramWebhookHandler({
       expectedSecret,
       repository,
-      router: processTelegramUpdate,
-      routerConfig: { rateLimitSecret },
+      // The router itself never calls Telegram. The one exception is made here, before
+      // the transaction: a fresh proof that the presser administers the review group.
+      router: async (args) => processTelegramUpdate({
+        ...args,
+        config: {
+          ...args.config,
+          ...(await resolveGroupAdminAssertion({
+            update: args.update,
+            repository,
+            telegramFactory,
+          })),
+        },
+      }),
+      routerConfig: { rateLimitSecret, env },
       afterIngest: async (result) => {
-        if (result?.duplicate) return;
-        await dispatcher.drain({
-          limit: INLINE_DRAIN_LIMIT,
-          maxMs: INLINE_DRAIN_MAX_MS,
-          // Publish runs in the daily cron / panel drain (Vercel-only mode);
-          // the inline path must stay strictly under the webhook time budget.
-          excludeJobTypes: ['publish'],
-        });
+        // A duplicate update still drains: a previous attempt may have committed its jobs
+        // and then failed to answer Telegram. Draining is idempotent (leased, single writer).
+        await dispatcher.drain({ limit: INLINE_DRAIN_LIMIT, maxMs: INLINE_DRAIN_MAX_MS });
+        const waitMs = delayedDrainWaitMs(result?.jobs);
+        if (waitMs > 0) {
+          await new Promise((resolve) => { setTimeout(resolve, waitMs); });
+          await dispatcher.drain({ limit: INLINE_DRAIN_LIMIT, maxMs: INLINE_DRAIN_MAX_MS });
+        }
       },
     });
   } catch (error) {

@@ -1244,11 +1244,24 @@ document.getElementById('refresh-admins').addEventListener('click', refreshTeleg
 document.getElementById('submission-filter').addEventListener('change', refreshSubmissions);
 
 // A binding saved under the environment the runtime never reads would be stored and
-// silently ignored, so the purpose picks its environment.
-document.getElementById('destination-purpose').addEventListener('change', (event) => {
-  const environment = DESTINATION_ENVIRONMENT[event.target.value];
-  if (environment) document.getElementById('destination-environment').value = environment;
+// silently ignored, so the form keeps purpose and environment consistent: the review
+// group is read from staging only (a production binding is refused here), while a
+// publish channel may be production (read first) or staging (fallback).
+const destinationPurpose = document.getElementById('destination-purpose');
+const destinationEnvironment = document.getElementById('destination-environment');
+
+function applyDestinationEnvironmentDefault() {
+  const expected = DESTINATION_ENVIRONMENT[destinationPurpose.value];
+  if (expected) destinationEnvironment.value = expected;
+}
+
+destinationPurpose.addEventListener('change', applyDestinationEnvironmentDefault);
+destinationEnvironment.addEventListener('change', () => {
+  if (destinationPurpose.value !== 'moderation' || destinationEnvironment.value === 'staging') return;
+  destinationEnvironment.value = 'staging';
+  showToast('گروه بازبینی با محیط staging خوانده می‌شود؛ محیط به staging برگشت.');
 });
+applyDestinationEnvironmentDefault();
 
 async function refreshOperations() {
   await Promise.all([

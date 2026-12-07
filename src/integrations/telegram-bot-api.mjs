@@ -387,11 +387,19 @@ export class TelegramBotApi {
     if (!result || typeof result.url !== 'string') {
       throw new TelegramBotApiError('TELEGRAM_RESPONSE_INVALID', { status: 502 });
     }
+    // Absent means Telegram's default set (everything except chat_member and the
+    // reaction types); an explicit list is what the last setWebhook call stored.
+    const allowedUpdates = Array.isArray(result.allowed_updates)
+      ? Object.freeze(result.allowed_updates
+        .filter((item) => typeof item === 'string' && item.length > 0 && item.length <= 64)
+        .slice(0, 100))
+      : null;
     return Object.freeze({
       url: boundedText(result.url, 512),
       pendingUpdateCount: Number.isSafeInteger(result.pending_update_count)
         ? result.pending_update_count : 0,
       lastErrorMessage: typeof result.last_error_message === 'string' ? 'present' : null,
+      allowedUpdates,
     });
   }
 

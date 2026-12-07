@@ -136,6 +136,35 @@ test('destination service does not query Telegram for an unregistered chat', asy
   assert.equal(calls.transactions, 0);
 });
 
+test('an unknown chat caused by a blind webhook registration is reported as such', async () => {
+  const request = (getWebhookInfo) => {
+    const { repository, calls } = createDestinationRepository({ record: null });
+    const telegram = { ...createTelegramStub(), getWebhookInfo };
+    return configureDestination({
+      actor, environment: 'staging', purpose: 'publish', chatId: '-100123',
+      expectedBotUserId: '12345', telegram, repository, now: () => new Date(NOW),
+    }).then(() => ({ code: null, calls }), (error) => ({ code: error.code, calls }));
+  };
+
+  // The registration the panel made before the discovery types existed: Telegram drops
+  // my_chat_member, so re-adding the bot can never make this chat known.
+  const blind = await request(async () => ({ allowedUpdates: ['message', 'channel_post', 'callback_query'] }));
+  assert.equal(blind.code, 'CHAT_DISCOVERY_DISABLED');
+  assert.equal(blind.calls.transactions, 0);
+
+  // Telegram's default set, an up-to-date list, and an unreadable registration all keep
+  // the plain "unknown chat" answer: only the registration is to blame when it is known.
+  for (const getWebhookInfo of [
+    async () => ({ allowedUpdates: null }),
+    async () => ({ allowedUpdates: ['message', 'callback_query', 'channel_post', 'my_chat_member', 'chat_member'] }),
+    async () => { throw new Error('telegram unavailable'); },
+  ]) {
+    const outcome = await request(getWebhookInfo);
+    assert.equal(outcome.code, 'CHAT_NOT_KNOWN');
+    assert.equal(outcome.calls.transactions, 0);
+  }
+});
+
 test('destination service makes no binding if Telegram rights or audit transaction fail', async () => {
   const noRights = createTelegramStub({ canPostMessages: false });
   const first = createDestinationRepository();

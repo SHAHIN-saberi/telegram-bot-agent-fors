@@ -15,6 +15,9 @@ let currentSession = { authenticated: false, stage: 'anonymous' };
 let bootstrapAvailable = false;
 let toastTimer = null;
 let botStatusLoading = false;
+// True while Telegram's live webhook registration filters out the events that make a
+// group or channel a known chat (my_chat_member / channel_post).
+let webhookDiscoveryBlocked = false;
 
 const errorText = new Map([
   ['ADMIN_AUTH_UNAVAILABLE', 'سرویس احراز هویت در دسترس نیست. تنظیمات سرور را بررسی کنید.'],
@@ -51,7 +54,8 @@ const errorText = new Map([
   ['UPSTREAM_TIMEOUT', 'پاسخ سرور بیش از حد طول کشید؛ کمی بعد دوباره تلاش کنید.'],
   ['PLATFORM_UNAVAILABLE', 'سرویس موقتاً در دسترس نیست؛ کمی بعد دوباره تلاش کنید.'],
   ['BOT_NOT_CONFIGURED', 'اتصال بات هنوز برقرار نیست؛ ابتدا توکن را ذخیره کنید.'],
-  ['CHAT_NOT_KNOWN', 'این چت هنوز از سمت بات ثبت نشده است. بات را در گروه یا کانال به‌عنوان ادمین اضافه کنید (اگر از قبل داخل گروه است، یک‌بار حذف و دوباره اضافه کنید)؛ بات همان لحظه شناسهٔ چت را داخل گروه می‌فرستد. سپس همان شناسه را اینجا وارد کنید.'],
+  ['CHAT_NOT_KNOWN', 'این چت هنوز از سمت بات ثبت نشده است. بات را در گروه یا کانال به‌عنوان ادمین اضافه کنید (اگر از قبل داخل گروه است، یک‌بار حذف و دوباره اضافه کنید)؛ در گروه، بات همان لحظه شناسهٔ چت را داخل گروه می‌فرستد. سپس «بازخوانی» را بزنید و از فهرست «چت‌هایی که بات می‌شناسد» انتخاب کنید.'],
+  ['CHAT_DISCOVERY_DISABLED', 'وب‌هوک تلگرام رویداد «عضویت بات در گروه» را دریافت نمی‌کند، پس بات هیچ گروهی را ثبت نمی‌کند. در کارت «دریافت پیام (Webhook)» روی «ثبت مجدد Webhook» بزنید، سپس بات را از گروه حذف و دوباره به‌عنوان ادمین اضافه کنید.'],
   ['CHAT_ID_INVALID', 'شناسهٔ چت معتبر نیست؛ شناسه‌ای را که بات داخل گروه فرستاده وارد کنید (شناسهٔ گروه و کانال با عدد منفی شروع می‌شود).'],
   ['BOT_ADMIN_REQUIRED', 'بات در این چت ادمین نیست؛ در گروه یا کانال، بات را به‌عنوان ادمین ارتقا دهید و دوباره ذخیره کنید.'],
   ['CHAT_VERIFICATION_FAILED', 'اطلاعات چت با چیزی که بات ثبت کرده یکی نیست؛ بات را در گروه حذف و دوباره به‌عنوان ادمین اضافه کنید و شناسهٔ جدید را وارد کنید.'],
@@ -533,6 +537,10 @@ async function performStepUp() {
   if (!stepUpIsFresh()) throw Object.assign(new Error('STEP_UP_REQUIRED'), { code: 'STEP_UP_REQUIRED' });
 }
 
+function renderKnownChatsWarning() {
+  document.getElementById('known-chats-warning').hidden = !webhookDiscoveryBlocked;
+}
+
 async function refreshWebhookStatus() {
   if (currentSession.stage !== 'authenticated') return;
   try {
@@ -540,8 +548,13 @@ async function refreshWebhookStatus() {
     const hook = result.webhook ?? {};
     const label = document.getElementById('webhook-status');
     const enable = document.getElementById('enable-webhook');
+    const reregister = document.getElementById('reregister-webhook');
     const disable = document.getElementById('disable-webhook');
     const flagOn = hook.enabled === true;
+    const missing = Array.isArray(hook.missingDiscoveryUpdates) ? hook.missingDiscoveryUpdates : [];
+    // A registration made before the discovery update types existed is alive but blind:
+    // Telegram drops the event that would have told the bot it was added to a group.
+    webhookDiscoveryBlocked = hook.registered === true && missing.length > 0;
     label.classList.remove('is-warning');
     if (hook.registered === true && flagOn) {
       label.textContent = hook.pendingUpdateCount > 0
@@ -569,6 +582,12 @@ async function refreshWebhookStatus() {
       enable.hidden = false;
       disable.hidden = true;
     }
+    if (webhookDiscoveryBlocked) {
+      label.textContent = 'فعال؛ اما رویداد «عضویت بات در گروه» دریافت نمی‌شود';
+      label.classList.add('is-warning');
+    }
+    reregister.hidden = !webhookDiscoveryBlocked;
+    renderKnownChatsWarning();
     if (typeof hook.lastError === 'string' && hook.lastError.length > 0) {
       label.textContent += ` · آخرین خطای تلگرام: ${hook.lastError.slice(0, 120)}`;
       label.classList.add('is-warning');
@@ -577,6 +596,32 @@ async function refreshWebhookStatus() {
     document.getElementById('webhook-status').textContent = '—';
   }
 }
+
+// Re-registering is the only way to change what an existing Telegram registration
+// delivers: setWebhook replaces the stored update list, and Telegram never replays a
+// membership event that was filtered out. So the bot must be added to the group again
+// afterwards.
+async function reregisterWebhook(button) {
+  setBusy(button, true, 'در حال ثبت مجدد…');
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/webhook/enable', { method: 'POST', body: {} });
+    showToast('وب‌هوک دوباره ثبت شد. حالا بات را از گروه حذف و دوباره به‌عنوان ادمین اضافه کنید و سپس «بازخوانی» را بزنید.');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'ثبت مجدد Webhook');
+    await refreshWebhookStatus().catch(() => {});
+    await refreshKnownChats().catch(() => {});
+  }
+}
+
+document.getElementById('reregister-webhook').addEventListener('click', (event) => {
+  void reregisterWebhook(event.currentTarget);
+});
+document.getElementById('reregister-webhook-known-chats').addEventListener('click', (event) => {
+  void reregisterWebhook(event.currentTarget);
+});
 
 document.getElementById('enable-webhook').addEventListener('click', async (event) => {
   const button = event.currentTarget;
@@ -792,7 +837,9 @@ async function refreshKnownChats() {
     const result = await api('/api/admin/known-chats');
     const chats = Array.isArray(result.knownChats) ? result.knownChats : [];
     if (chats.length === 0) {
-      list.replaceChildren(el('li', 'data-empty', 'بات هنوز هیچ گروه یا کانالی را ثبت نکرده است. بات را در گروه بازبینی به‌عنوان ادمین اضافه کنید (اگر از قبل داخل گروه است، یک‌بار حذف و دوباره اضافه کنید) و بعد «بازخوانی» را بزنید.'));
+      list.replaceChildren(el('li', 'data-empty', webhookDiscoveryBlocked
+        ? 'وب‌هوک رویداد «عضویت بات در گروه» را دریافت نمی‌کند، پس هیچ گروهی ثبت نمی‌شود. اول «ثبت مجدد Webhook» را بزنید، بعد بات را از گروه حذف و دوباره به‌عنوان ادمین اضافه کنید.'
+        : 'بات هنوز هیچ گروه یا کانالی را ثبت نکرده است. بات را در گروه بازبینی به‌عنوان ادمین اضافه کنید (اگر از قبل داخل گروه است، یک‌بار حذف و دوباره اضافه کنید) و بعد «بازخوانی» را بزنید.'));
       return;
     }
     list.replaceChildren(...chats.map((chat) => {
@@ -1236,6 +1283,7 @@ document.getElementById('owner-disconnect').addEventListener('click', async (eve
 });
 
 document.getElementById('refresh-destinations').addEventListener('click', () => {
+  void refreshWebhookStatus();
   void refreshDestinations();
   void refreshKnownChats();
 });

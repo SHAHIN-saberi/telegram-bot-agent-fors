@@ -165,9 +165,13 @@ test('webhook activation routes gate on session/CSRF/step-up and call Telegram w
     },
   };
   const telegramCalls = [];
+  // What Telegram reports for the live registration; the first value is the list the
+  // panel stored before the discovery update types existed.
+  let liveAllowedUpdates = ['message', 'channel_post', 'callback_query'];
   const telegramFactory = (token) => ({
     async setWebhook(input) {
       telegramCalls.push({ method: 'setWebhook', token, input });
+      liveAllowedUpdates = [...input.allowedUpdates];
       return true;
     },
     async deleteWebhook(input) {
@@ -176,7 +180,12 @@ test('webhook activation routes gate on session/CSRF/step-up and call Telegram w
     },
     async getWebhookInfo() {
       telegramCalls.push({ method: 'getWebhookInfo', token });
-      return { url: `${ORIGIN}/webhooks/telegram`, pendingUpdateCount: 0, lastErrorMessage: null };
+      return {
+        url: `${ORIGIN}/webhooks/telegram`,
+        pendingUpdateCount: 0,
+        lastErrorMessage: null,
+        allowedUpdates: liveAllowedUpdates,
+      };
     },
   });
   const env = { TELEGRAM_WEBHOOK_SECRET: 'whsec_test_secret_value', TELEGRAM_WEBHOOK_ENABLED: '1' };
@@ -209,6 +218,11 @@ test('webhook activation routes gate on session/CSRF/step-up and call Telegram w
   assert.equal(status.json.webhook.registered, true, 'status must reflect live Telegram state');
   assert.equal(status.json.webhook.liveState, 'ok');
   assert.equal(status.json.webhook.lastError, null);
+  // A registration stored before the discovery types existed is registered and alive,
+  // but the bot can never learn that it was added to a group: the panel must see that.
+  assert.deepEqual(status.json.webhook.allowedUpdates, ['message', 'channel_post', 'callback_query']);
+  assert.deepEqual(status.json.webhook.missingDiscoveryUpdates, ['my_chat_member']);
+  assert.equal(status.json.webhook.discoveryOk, false);
 
   const rejected = await invoke('POST', '/api/admin/webhook/enable', {
     headers: { origin: ORIGIN, cookie, 'content-type': 'application/json' },
@@ -231,7 +245,21 @@ test('webhook activation routes gate on session/CSRF/step-up and call Telegram w
   assert.deepEqual(setCalls[0].input.allowedUpdates, [
     'message', 'callback_query', 'channel_post', 'my_chat_member', 'chat_member',
   ]);
+  assert.deepEqual(enabled.json.webhook.allowedUpdates, [
+    'message', 'callback_query', 'channel_post', 'my_chat_member', 'chat_member',
+  ]);
   assert.equal(audits[0].action, 'webhook.enable');
+
+  // Registering again is what changes what an existing registration delivers.
+  const renewed = await invoke('GET', '/api/admin/webhook', { headers: { cookie } });
+  assert.deepEqual(renewed.json.webhook.missingDiscoveryUpdates, []);
+  assert.equal(renewed.json.webhook.discoveryOk, true);
+  // Telegram's own default set (no stored list) delivers both discovery types.
+  liveAllowedUpdates = null;
+  const byDefault = await invoke('GET', '/api/admin/webhook', { headers: { cookie } });
+  assert.equal(byDefault.json.webhook.allowedUpdates, null);
+  assert.deepEqual(byDefault.json.webhook.missingDiscoveryUpdates, []);
+  assert.equal(byDefault.json.webhook.discoveryOk, true);
 
   const disabled = await invoke('POST', '/api/admin/webhook/disable', {
     headers: authHeaders, body: {},

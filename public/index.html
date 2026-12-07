@@ -148,6 +148,7 @@
               <div><span>دریافت پیام (Webhook)</span><strong id="webhook-status">در حال بررسی</strong></div>
               <div class="panel-actions">
                 <button class="button button-outline button-compact" id="enable-webhook" type="button" hidden>فعال‌سازی Webhook</button>
+                <button class="button button-outline button-compact" id="reregister-webhook" type="button" hidden>ثبت مجدد Webhook</button>
                 <button class="button button-outline button-quiet button-compact" id="disable-webhook" type="button" hidden>غیرفعال‌سازی Webhook</button>
               </div>
             </div>
@@ -180,6 +181,10 @@
             </div>
             <p class="integration-copy">مقصد «ارسال» همان کانال انتشار است؛ اتصال با getChat و عضویت بات بررسی و سپس ذخیره می‌شود. برای گروه بازبینی، بات باید داخل گروه ادمین باشد؛ به‌محض افزودن بات، شناسهٔ گروه را خودش داخل همان گروه می‌فرستد و همان را اینجا وارد کنید. گروه بازبینی با محیط staging خوانده می‌شود و کانال انتشار با production (اگر نبود، staging).</p>
             <ul class="data-list" id="destinations-list"><li class="data-empty">در حال بارگذاری…</li></ul>
+            <div class="known-chats-warning" id="known-chats-warning" hidden>
+              <p>وب‌هوک تلگرام رویداد «عضویت بات در گروه» را دریافت نمی‌کند؛ تا اصلاح آن هیچ گروه یا کانالی به این فهرست اضافه نمی‌شود. <strong>اول «ثبت مجدد Webhook» را بزنید، بعد</strong> بات را از گروه حذف و دوباره به‌عنوان ادمین اضافه کنید و «بازخوانی» را بزنید.</p>
+              <button class="button button-outline button-compact" id="reregister-webhook-known-chats" type="button">ثبت مجدد Webhook</button>
+            </div>
             <p class="fine-print known-chats-title">چت‌هایی که بات می‌شناسد (گروه‌ها و کانال‌هایی که بات در آن‌ها ثبت شده است). با «انتخاب»، شناسه در فرم زیر قرار می‌گیرد:</p>
             <ul class="data-list" id="known-chats-list"><li class="data-empty">در حال بارگذاری…</li></ul>
             <form class="inline-form" id="destination-form" autocomplete="off">

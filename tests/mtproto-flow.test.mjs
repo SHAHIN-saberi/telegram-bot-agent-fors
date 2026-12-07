@@ -1239,6 +1239,34 @@ test('setWebhook/deleteWebhook call the Bot API with the secret and validate inp
   );
 });
 
+test('getWebhookInfo reports the stored allowed_updates and never the Telegram error text', async () => {
+  let result = {
+    url: 'https://panel.example.vercel.app/webhooks/telegram',
+    pending_update_count: 3,
+    last_error_message: 'Wrong response from the webhook: 500 Internal Server Error',
+    allowed_updates: ['message', 'callback_query', 'channel_post', 'my_chat_member', 'chat_member', 7, ''],
+  };
+  const api = new TelegramBotApi({
+    token: '123456:ABC-DEF123',
+    fetchImpl: async () => new Response(JSON.stringify({ ok: true, result }), { status: 200 }),
+  });
+
+  const info = await api.getWebhookInfo();
+  assert.equal(info.url, 'https://panel.example.vercel.app/webhooks/telegram');
+  assert.equal(info.pendingUpdateCount, 3);
+  assert.equal(info.lastErrorMessage, 'present');
+  assert.deepEqual(info.allowedUpdates, [
+    'message', 'callback_query', 'channel_post', 'my_chat_member', 'chat_member',
+  ]);
+
+  // No stored list means Telegram's own default set, which is not the same as an
+  // explicit empty list of types; `null` keeps that distinction visible to the caller.
+  result = { url: 'https://panel.example.vercel.app/webhooks/telegram', pending_update_count: 0 };
+  const byDefault = await api.getWebhookInfo();
+  assert.equal(byDefault.allowedUpdates, null);
+  assert.equal(byDefault.lastErrorMessage, null);
+});
+
 test('GramJS long user IDs are accepted without loss of precision', () => {
   assert.equal(mtprotoUserId({ toString: () => '777001' }), '777001');
   assert.equal(mtprotoUserId(777001n), '777001');

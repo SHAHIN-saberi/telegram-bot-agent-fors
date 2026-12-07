@@ -1,5 +1,6 @@
 import { ApplicationError } from '../domain/errors.mjs';
 import { isTelegramWebhookEnabled } from '../domain/feature-flags.mjs';
+import { missingDiscoveryUpdates } from '../domain/telegram-updates.mjs';
 import { createTelegramWebhookHandler } from '../http/telegram-webhook.mjs';
 import { TelegramBotApi } from '../integrations/telegram-bot-api.mjs';
 import { PostgresRepository, createPostgresPoolFromEnvironment } from '../repositories/postgres-repository.mjs';
@@ -54,6 +55,7 @@ export async function readWebhookHealth({
   let liveState = 'ok';
   let registered = false;
   let pendingUpdateCount = null;
+  let discoveryOk = null;
   try {
     const token = await repository.getActiveBotToken();
     if (!token) {
@@ -62,23 +64,29 @@ export async function readWebhookHealth({
       const info = await telegramFactory(token).getWebhookInfo();
       registered = typeof info.url === 'string' && info.url.length > 0;
       pendingUpdateCount = Number.isInteger(info.pendingUpdateCount) ? info.pendingUpdateCount : 0;
+      // A registration that filters out my_chat_member / channel_post is alive but
+      // blind: no group or channel can ever reach the panel's known-chat list.
+      discoveryOk = missingDiscoveryUpdates(info.allowedUpdates).length === 0;
     }
   } catch {
     liveState = 'unavailable';
   }
 
-  return Object.freeze({ enabled: true, registered, pendingUpdateCount, liveState });
+  return Object.freeze({ enabled: true, registered, pendingUpdateCount, discoveryOk, liveState });
 }
 
 /**
  * The keep-alive probe is unauthenticated, so its response carries liveness only. Whether the
  * webhook is registered and how many updates Telegram is holding stay behind admin auth
- * (GET /api/admin/webhook), where the panel reads them.
+ * (GET /api/admin/webhook), where the panel reads them. A registration that cannot receive
+ * chat-discovery events is reported as the degraded state it is (`discovery_blocked`); which
+ * types are missing stays behind admin auth.
  */
 export function toPublicWebhookHealth(health) {
+  const liveState = typeof health?.liveState === 'string' ? health.liveState : 'unknown';
   return Object.freeze({
     enabled: health?.enabled === true,
-    liveState: typeof health?.liveState === 'string' ? health.liveState : 'unknown',
+    liveState: liveState === 'ok' && health?.discoveryOk === false ? 'discovery_blocked' : liveState,
   });
 }
 

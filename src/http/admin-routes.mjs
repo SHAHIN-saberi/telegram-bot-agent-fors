@@ -1,6 +1,6 @@
 import { ApplicationError } from '../domain/errors.mjs';
 import { isTelegramWebhookEnabled } from '../domain/feature-flags.mjs';
-import { withRequiredDiscoveryUpdates } from '../domain/telegram-updates.mjs';
+import { missingDiscoveryUpdates, withRequiredDiscoveryUpdates } from '../domain/telegram-updates.mjs';
 import { configureDestination } from '../services/destination-service.mjs';
 import { decideSubmissionForPanel } from '../services/submission-decision-service.mjs';
 import { createOwnerSessionService } from '../services/owner-session-service.mjs';
@@ -299,6 +299,8 @@ export function createAdminHandler({
           let pendingUpdateCount = null;
           let lastError = null;
           let liveState = 'ok';
+          let allowedUpdates = null;
+          let missingDiscovery = null;
           try {
             const token = await repository.getActiveBotToken();
             if (token) {
@@ -306,6 +308,8 @@ export function createAdminHandler({
               registered = typeof info.url === 'string' && info.url.length > 0;
               pendingUpdateCount = Number.isInteger(info.pendingUpdateCount) ? info.pendingUpdateCount : 0;
               lastError = info.lastErrorMessage ?? null;
+              allowedUpdates = Array.isArray(info.allowedUpdates) ? [...info.allowedUpdates] : null;
+              missingDiscovery = [...missingDiscoveryUpdates(info.allowedUpdates)];
             } else {
               liveState = 'bot_missing';
             }
@@ -320,6 +324,12 @@ export function createAdminHandler({
             liveState,
             url,
             secretConfigured: typeof secret === 'string' && secret.length >= 6,
+            // What Telegram will actually deliver. `allowedUpdates: null` is Telegram's
+            // default set; a non-empty `missingDiscoveryUpdates` means no group or channel
+            // can ever become a known chat until the webhook is registered again.
+            allowedUpdates,
+            missingDiscoveryUpdates: missingDiscovery,
+            discoveryOk: missingDiscovery === null ? null : missingDiscovery.length === 0,
           } });
           return;
         }
@@ -533,13 +543,14 @@ export function createAdminHandler({
         const token = await repository.getActiveBotToken();
         if (!token) throw new ApplicationError('BOT_NOT_CONFIGURED', 400);
         const url = `${config.origin}/webhooks/telegram`;
+        // my_chat_member / chat_member are what make a group or channel a
+        // "known chat"; without them no destination can ever be configured.
+        const allowedUpdates = withRequiredDiscoveryUpdates(['message', 'callback_query']);
         try {
           await telegramFactory(token).setWebhook({
             url,
             secretToken: secret,
-            // my_chat_member / chat_member are what make a group or channel a
-            // "known chat"; without them no destination can ever be configured.
-            allowedUpdates: withRequiredDiscoveryUpdates(['message', 'callback_query']),
+            allowedUpdates,
             dropPendingUpdates: true,
           });
         } catch (error) {
@@ -552,7 +563,7 @@ export function createAdminHandler({
           resourceType: 'telegram_webhook',
           metadata: { url },
         }));
-        send(res, 200, { ok: true, webhook: { enabled: true, url } });
+        send(res, 200, { ok: true, webhook: { enabled: true, url, allowedUpdates } });
         return;
       }
       if (route === '/webhook/disable') {

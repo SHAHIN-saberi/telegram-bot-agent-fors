@@ -111,6 +111,28 @@ export const REQUIRED_CHAT_DISCOVERY_UPDATES = Object.freeze([
   'chat_member',
 ]);
 
+// The two types without which no group or channel can ever become a known chat: the
+// bot learns about a chat from its own membership change (my_chat_member) or from a
+// post in a channel it administers (channel_post). `chat_member` is extra evidence
+// about a chat the bot is already in, not a prerequisite.
+const ESSENTIAL_CHAT_DISCOVERY_UPDATES = Object.freeze(['channel_post', 'my_chat_member']);
+
+/**
+ * Which essential discovery update types a live Telegram registration will not deliver.
+ * `null`, `undefined` and `[]` all mean Telegram's own default (every type except
+ * chat_member, message_reaction and message_reaction_count), which delivers both
+ * essential types; any explicit list is compared entry by entry.
+ */
+export function missingDiscoveryUpdates(registeredUpdates) {
+  if (registeredUpdates === null || registeredUpdates === undefined) return Object.freeze([]);
+  if (!Array.isArray(registeredUpdates) || registeredUpdates.some((item) => typeof item !== 'string')) {
+    throw new ApplicationError('INVALID_ALLOWED_UPDATES', 400);
+  }
+  if (registeredUpdates.length === 0) return Object.freeze([]);
+  const registered = new Set(registeredUpdates);
+  return Object.freeze(ESSENTIAL_CHAT_DISCOVERY_UPDATES.filter((type) => !registered.has(type)));
+}
+
 export function withRequiredDiscoveryUpdates(configuredUpdates = []) {
   if (!Array.isArray(configuredUpdates) || configuredUpdates.some((item) => typeof item !== 'string')) {
     throw new ApplicationError('INVALID_ALLOWED_UPDATES', 400);

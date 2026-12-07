@@ -1,5 +1,5 @@
 import { ApplicationError } from '../domain/errors.mjs';
-import { normalizeTelegramId } from '../domain/telegram-updates.mjs';
+import { missingDiscoveryUpdates, normalizeTelegramId } from '../domain/telegram-updates.mjs';
 import { assertRecentDestinationStepUp, validateDestinationSelection } from '../domain/destination-policy.mjs';
 
 /**
@@ -35,7 +35,23 @@ export async function configureDestination({
 
   const normalizedId = normalizeTelegramId(chatId);
   const initialRecord = await repository.getKnownChat(normalizedId);
-  if (!initialRecord || initialRecord.active !== true) throw new ApplicationError('CHAT_NOT_KNOWN', 404);
+  if (!initialRecord || initialRecord.active !== true) {
+    // The bot has never seen this chat. If Telegram's live registration filters out the
+    // events that would have revealed it, removing and re-adding the bot cannot help:
+    // the registration itself has to be renewed first. Say so instead of "unknown chat".
+    if (typeof telegram.getWebhookInfo === 'function') {
+      let info = null;
+      try {
+        info = await telegram.getWebhookInfo();
+      } catch {
+        info = null;
+      }
+      if (info && missingDiscoveryUpdates(info.allowedUpdates).length > 0) {
+        throw new ApplicationError('CHAT_DISCOVERY_DISABLED', 409);
+      }
+    }
+    throw new ApplicationError('CHAT_NOT_KNOWN', 404);
+  }
 
   const botId = normalizeTelegramId(expectedBotUserId, { allowNegative: false });
   const [verifiedChat, botMember] = await Promise.all([

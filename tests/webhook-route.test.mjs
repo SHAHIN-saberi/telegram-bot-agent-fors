@@ -4,6 +4,7 @@ import { createServer } from '../server.mjs';
 import { createTelegramWebhookHandler } from '../src/http/telegram-webhook.mjs';
 import {
   createTelegramWebhookRuntime,
+  readWebhookHealth,
   toPublicWebhookHealth,
 } from '../src/runtime/telegram-webhook-runtime.mjs';
 import { createTelegramWebhookSecret } from '../src/security/webhook-secret.mjs';
@@ -177,7 +178,7 @@ test('runtime leaves webhook disabled by default and refuses incomplete secret c
 
 test('public webhook probe exposes liveness only, never the Telegram queue state', () => {
   assert.deepEqual(toPublicWebhookHealth({
-    enabled: true, registered: true, pendingUpdateCount: 42, liveState: 'ok',
+    enabled: true, registered: true, pendingUpdateCount: 42, discoveryOk: true, liveState: 'ok',
   }), { enabled: true, liveState: 'ok' });
   assert.deepEqual(toPublicWebhookHealth({
     enabled: false, registered: false, pendingUpdateCount: null, liveState: 'disabled',
@@ -188,6 +189,33 @@ test('public webhook probe exposes liveness only, never the Telegram queue state
   for (const unexpected of [undefined, null, {}, { enabled: 'true', liveState: 7 }]) {
     assert.deepEqual(toPublicWebhookHealth(unexpected), { enabled: false, liveState: 'unknown' });
   }
+});
+
+test('health snapshot flags a registration that cannot deliver chat-discovery events', async () => {
+  const healthWith = (info) => readWebhookHealth({
+    repository: { async getActiveBotToken() { return '123456:token'; } },
+    telegramFactory: () => ({ async getWebhookInfo() { return info; } }),
+  });
+
+  const blind = await healthWith({
+    url: 'https://panel.example/webhooks/telegram', pendingUpdateCount: 0,
+    allowedUpdates: ['message', 'channel_post', 'callback_query'],
+  });
+  assert.equal(blind.registered, true);
+  assert.equal(blind.discoveryOk, false);
+  // Alive, but degraded: monitoring sees the state, not which types are missing.
+  assert.deepEqual(toPublicWebhookHealth(blind), { enabled: true, liveState: 'discovery_blocked' });
+
+  const current = await healthWith({
+    url: 'https://panel.example/webhooks/telegram', pendingUpdateCount: 0,
+    allowedUpdates: ['message', 'callback_query', 'channel_post', 'my_chat_member', 'chat_member'],
+  });
+  assert.equal(current.discoveryOk, true);
+  assert.deepEqual(toPublicWebhookHealth(current), { enabled: true, liveState: 'ok' });
+
+  const byDefault = await healthWith({ url: 'https://panel.example/webhooks/telegram', pendingUpdateCount: 0 });
+  assert.equal(byDefault.discoveryOk, true);
+  assert.deepEqual(toPublicWebhookHealth(byDefault), { enabled: true, liveState: 'ok' });
 });
 
 test('webhook route returns Allow for unsupported methods', async () => {

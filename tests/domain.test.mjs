@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApplicationError } from '../src/domain/errors.mjs';
-import { extractKnownChatFromUpdate, normalizeTelegramChatId, normalizeTelegramId, withRequiredDiscoveryUpdates } from '../src/domain/telegram-updates.mjs';
+import { extractKnownChatFromUpdate, missingDiscoveryUpdates, normalizeTelegramChatId, normalizeTelegramId, withRequiredDiscoveryUpdates } from '../src/domain/telegram-updates.mjs';
 import { validateDestinationSelection } from '../src/domain/destination-policy.mjs';
 import { isTelegramWebhookEnabled } from '../src/domain/feature-flags.mjs';
 import { decideSubmission } from '../src/domain/moderation.mjs';
@@ -78,6 +78,29 @@ test('allowed update configuration always includes the required discovery update
     withRequiredDiscoveryUpdates(['message', 'channel_post', 'message']),
     ['message', 'channel_post', 'my_chat_member', 'chat_member'],
   );
+});
+
+test('a live registration reports which discovery update types Telegram will not deliver', () => {
+  // Telegram's own default (no stored list) delivers my_chat_member and channel_post.
+  for (const absent of [null, undefined, []]) {
+    assert.deepEqual(missingDiscoveryUpdates(absent), []);
+  }
+  // What the panel registered before the discovery types existed: alive, but the bot
+  // never learns that it was added to a group.
+  assert.deepEqual(
+    missingDiscoveryUpdates(['message', 'channel_post', 'callback_query']),
+    ['my_chat_member'],
+  );
+  assert.deepEqual(missingDiscoveryUpdates(['message', 'callback_query']), ['channel_post', 'my_chat_member']);
+  assert.deepEqual(
+    missingDiscoveryUpdates(withRequiredDiscoveryUpdates(['message', 'callback_query'])),
+    [],
+  );
+  // `chat_member` alone is extra evidence about a chat the bot is already in, not a
+  // prerequisite, so a default-shaped list that omits it is not a blocked registration.
+  assert.deepEqual(missingDiscoveryUpdates(['message', 'my_chat_member']), ['channel_post']);
+  assertAppError(() => missingDiscoveryUpdates('message'), 'INVALID_ALLOWED_UPDATES');
+  assertAppError(() => missingDiscoveryUpdates(['message', 7]), 'INVALID_ALLOWED_UPDATES');
 });
 
 test('the webhook feature flag has one meaning for the runtime and the panel', () => {

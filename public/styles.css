@@ -218,6 +218,7 @@ button:disabled { opacity: .65; cursor: wait; }
 .data-list .data-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .data-empty { justify-content: center; color: #7f8da4; }
 .data-list .button-compact { height: 30px; padding: 0 11px; font-size: 11px; }
+.known-chats-title { margin: 18px 0 0; }
 .queue-controls { display: flex; gap: 10px; align-items: center; }
 .queue-controls select { height: 34px; border: 1px solid #2a3852; border-radius: 9px; background: #121c2f; color: #c6d1e2; font-size: 12px; padding: 0 9px; }
 .state-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 10.5px; font-weight: 700; background: #1c2942; color: #aab8cd; }

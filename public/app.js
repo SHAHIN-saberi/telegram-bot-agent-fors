@@ -733,6 +733,18 @@ const STATE_LABELS = {
   publish_uncertain: 'انتشار نامطمئن',
 };
 const PURPOSE_LABELS = { moderation: 'بازبینی', publish: 'انتشار' };
+const CHAT_TYPE_LABELS = { group: 'گروه', supergroup: 'سوپرگروه', channel: 'کانال' };
+const BOT_STATUS_LABELS = {
+  creator: 'سازنده',
+  administrator: 'ادمین',
+  member: 'عضو',
+  restricted: 'محدود',
+  left: 'خارج‌شده',
+  kicked: 'اخراج‌شده',
+};
+// The environment the runtime reads for each purpose: the review group from staging,
+// the publish channel from production (falling back to staging).
+const DESTINATION_ENVIRONMENT = { moderation: 'staging', publish: 'production' };
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -763,6 +775,44 @@ async function refreshDestinations() {
       );
       const chatId = el('span', 'data-ltr', destination.chatId);
       row.append(main, chatId);
+      return row;
+    }));
+  } catch (error) {
+    listFailure(list, error);
+  }
+}
+
+/**
+ * The groups and channels the bot has registered. The destination form only accepts
+ * one of these, so the id is picked here instead of being typed from memory.
+ */
+async function refreshKnownChats() {
+  const list = document.getElementById('known-chats-list');
+  try {
+    const result = await api('/api/admin/known-chats');
+    const chats = Array.isArray(result.knownChats) ? result.knownChats : [];
+    if (chats.length === 0) {
+      list.replaceChildren(el('li', 'data-empty', 'بات هنوز هیچ گروه یا کانالی را ثبت نکرده است. بات را در گروه بازبینی به‌عنوان ادمین اضافه کنید (اگر از قبل داخل گروه است، یک‌بار حذف و دوباره اضافه کنید) و بعد «بازخوانی» را بزنید.'));
+      return;
+    }
+    list.replaceChildren(...chats.map((chat) => {
+      const row = el('li');
+      const main = el('div', 'data-main');
+      const status = BOT_STATUS_LABELS[chat.botStatus] ?? chat.botStatus ?? 'نامشخص';
+      main.append(
+        el('strong', null, chat.title || chat.username || 'بدون عنوان'),
+        el('span', 'data-meta', `${CHAT_TYPE_LABELS[chat.chatType] ?? chat.chatType ?? 'چت'} · وضعیت بات: ${status}`),
+      );
+      const actions = el('div', 'data-actions');
+      const pick = el('button', 'button button-outline button-compact', 'انتخاب');
+      pick.type = 'button';
+      pick.addEventListener('click', () => {
+        const input = document.getElementById('destination-chat-id');
+        input.value = chat.chatId;
+        input.focus();
+      });
+      actions.append(el('span', 'data-ltr', chat.chatId), pick);
+      row.append(main, actions);
       return row;
     }));
   } catch (error) {
@@ -1185,14 +1235,25 @@ document.getElementById('owner-disconnect').addEventListener('click', async (eve
   await refreshOwnerSession();
 });
 
-document.getElementById('refresh-destinations').addEventListener('click', refreshDestinations);
+document.getElementById('refresh-destinations').addEventListener('click', () => {
+  void refreshDestinations();
+  void refreshKnownChats();
+});
 document.getElementById('refresh-submissions').addEventListener('click', refreshSubmissions);
 document.getElementById('refresh-admins').addEventListener('click', refreshTelegramAdmins);
 document.getElementById('submission-filter').addEventListener('change', refreshSubmissions);
 
+// A binding saved under the environment the runtime never reads would be stored and
+// silently ignored, so the purpose picks its environment.
+document.getElementById('destination-purpose').addEventListener('change', (event) => {
+  const environment = DESTINATION_ENVIRONMENT[event.target.value];
+  if (environment) document.getElementById('destination-environment').value = environment;
+});
+
 async function refreshOperations() {
   await Promise.all([
     refreshDestinations().catch(() => {}),
+    refreshKnownChats().catch(() => {}),
     refreshSubmissions().catch(() => {}),
     refreshTelegramAdmins().catch(() => {}),
     refreshOwnerSession().catch(() => {}),

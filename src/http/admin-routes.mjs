@@ -30,6 +30,7 @@ function isAuthorized(actor) {
 const GET_ROUTES = new Set([
   '/bot-token',
   '/destinations',
+  '/known-chats',
   '/submissions',
   '/telegram-admins',
   '/owner-session',
@@ -250,6 +251,14 @@ export function createAdminHandler({
         if (route === '/destinations') {
           const destinations = await repository.transaction((tx) => tx.listDestinationBindings());
           send(res, 200, { ok: true, destinations });
+          return;
+        }
+        if (route === '/known-chats') {
+          // The groups and channels the bot has actually registered (membership event
+          // or channel post). It is what the destination form can accept, so the panel
+          // shows it instead of making the owner guess a chat id. Read-only.
+          const knownChats = await repository.transaction((tx) => tx.listKnownChats({ activeOnly: true }));
+          send(res, 200, { ok: true, knownChats });
           return;
         }
         if (route === '/submissions') {

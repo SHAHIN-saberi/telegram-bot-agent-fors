@@ -708,6 +708,82 @@ test('GET /api/admin/destinations uses the repository destination-bindings query
   assert.deepEqual(result.json.destinations[0], row);
 });
 
+test('GET /api/admin/known-chats lists the active chats the bot registered and is read-only', async () => {
+  const secrets = createSessionSecrets();
+  const sessionHash = hashSessionToken(secrets.sessionToken);
+  const session = {
+    adminId: '20000000-0000-4000-8000-000000000004',
+    username: 'operator',
+    role: 'superadmin',
+    active: true,
+    authLevel: 'full',
+    stepUpVerifiedAt: new Date().toISOString(),
+    mustRotateCredentials: false,
+    csrfTokenHash: hashCsrfToken(secrets.csrfToken),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const chats = [Object.freeze({
+    chatId: '-5453329721',
+    chatType: 'supergroup',
+    title: 'Review group',
+    username: null,
+    evidenceUpdateTypes: Object.freeze(['my_chat_member']),
+    botStatus: 'administrator',
+    canPostMessages: true,
+    lastSeenUpdateId: '341061848',
+    lastSeenAt: '2026-12-07T00:20:00.000Z',
+    active: true,
+  })];
+  let requested = null;
+  const repository = {
+    async getAdminSession(receivedHash) {
+      return receivedHash.equals(sessionHash) ? session : null;
+    },
+    async transaction(work) {
+      return work({
+        async listKnownChats(options) {
+          requested = options;
+          return chats;
+        },
+      });
+    },
+  };
+  const handler = createAdminHandler({
+    authService: { async requireFullSession() { return { sessionTokenHash: sessionHash, session }; } },
+    botIntegrationService: { async getStatus() { return { configured: false, status: 'not_configured' }; } },
+    repository,
+    config: CONFIG,
+  });
+  const invoke = async (method, url) => {
+    const result = {};
+    const req = {
+      method,
+      url,
+      headers: { cookie: `__Host-panel_session=${secrets.sessionToken}` },
+      resume() {},
+    };
+    const res = {
+      writeHead(status, headers) { result.status = status; result.headers = headers; },
+      end(body) { result.body = body; },
+    };
+    await handler(req, res);
+    result.json = JSON.parse(result.body);
+    return result;
+  };
+
+  const listed = await invoke('GET', '/api/admin/known-chats');
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.json, { ok: true, knownChats: chats });
+  // Only chats the destination form can accept; a removed bot is not offered.
+  assert.deepEqual(requested, { activeOnly: true });
+
+  // The route only reads; nothing can be written through it.
+  const written = await invoke('POST', '/api/admin/known-chats');
+  assert.equal(written.status, 405);
+  assert.equal(written.headers.allow, 'GET');
+  assert.deepEqual(written.json, { error: 'METHOD_NOT_ALLOWED' });
+});
+
 function createStepUpHarness(adminId) {
   const secrets = createSessionSecrets();
   const sessionHash = hashSessionToken(secrets.sessionToken);

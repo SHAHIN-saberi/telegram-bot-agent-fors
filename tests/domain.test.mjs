@@ -6,6 +6,13 @@ import { validateDestinationSelection } from '../src/domain/destination-policy.m
 import { isTelegramWebhookEnabled } from '../src/domain/feature-flags.mjs';
 import { decideSubmission } from '../src/domain/moderation.mjs';
 import { buildPublishCommand } from '../src/domain/publish-policy.mjs';
+import {
+  buildForwardCommand,
+  chatIdFromPeerKey,
+  normalizeOwnerDialog,
+  normalizePeerKey,
+  peerKeyFromChatId,
+} from '../src/domain/forward-policy.mjs';
 
 const NOW = Date.parse('2026-12-01T12:00:00.000Z');
 const actor = Object.freeze({
@@ -289,4 +296,98 @@ test('intake recognizes common anonymous content and rejects service or paid eve
   assert.equal(classifyMessageContent({ photo: [{}], media_group_id: 'group1' }).mediaGroupId, 'group1');
   assert.equal(classifyMessageContent({ service_message: true }).supported, false);
   assert.equal(classifyMessageContent({ paid_media: {} }).supported, false);
+});
+
+test('owner dialogs become panel-safe facts and peer keys map to Bot API chat ids', () => {
+  assert.equal(peerKeyFromChatId('-1001234567890'), 'channel:1234567890');
+  assert.equal(peerKeyFromChatId('-555001'), 'chat:555001');
+  assert.equal(peerKeyFromChatId('777001'), 'user:777001');
+  assert.equal(peerKeyFromChatId('not-a-chat'), null);
+  assert.equal(chatIdFromPeerKey('channel:1234567890'), '-1001234567890');
+  assert.equal(chatIdFromPeerKey('chat:555001'), '-555001');
+  assert.equal(chatIdFromPeerKey('self:777001'), '777001');
+  assert.equal(normalizePeerKey('channel:0123'), null);
+  assert.equal(normalizePeerKey('bot:1'), null);
+  assert.equal(normalizePeerKey(' user:777001 '), 'user:777001');
+
+  const saved = normalizeOwnerDialog({
+    title: 'Saved',
+    entity: { className: 'User', id: 777001, isSelf: true },
+  });
+  assert.deepEqual(saved, {
+    peerKey: 'self:777001', chatId: '777001', chatType: 'self', title: 'Saved', username: null, canSend: true,
+  });
+
+  const group = normalizeOwnerDialog({
+    title: 'Kir',
+    entity: { className: 'Channel', id: 5897088460, megagroup: true, username: 'kir_group' },
+  });
+  assert.equal(group.peerKey, 'channel:5897088460');
+  assert.equal(group.chatId, '-1005897088460');
+  assert.equal(group.chatType, 'supergroup');
+  assert.equal(group.username, 'kir_group');
+  assert.equal(group.canSend, true);
+
+  // A broadcast channel only accepts posts from admins who may post.
+  assert.equal(normalizeOwnerDialog({
+    title: 'Feed', entity: { className: 'Channel', id: 5, broadcast: true },
+  }).canSend, false);
+  assert.equal(normalizeOwnerDialog({
+    title: 'Feed', entity: { className: 'Channel', id: 5, broadcast: true, adminRights: { postMessages: true } },
+  }).canSend, true);
+  // A restricted member, a group that bans writing for everyone, and a forbidden peer.
+  assert.equal(normalizeOwnerDialog({
+    title: 'Muted', entity: { className: 'Channel', id: 6, megagroup: true, bannedRights: { sendMessages: true } },
+  }).canSend, false);
+  assert.equal(normalizeOwnerDialog({
+    title: 'Read only', entity: { className: 'Channel', id: 7, megagroup: true, defaultBannedRights: { sendMessages: true } },
+  }).canSend, false);
+  assert.equal(normalizeOwnerDialog({
+    title: 'Read only', entity: { className: 'Channel', id: 7, megagroup: true, defaultBannedRights: { sendMessages: true }, adminRights: { changeInfo: true } },
+  }).canSend, true);
+  assert.equal(normalizeOwnerDialog({ entity: { className: 'ChatForbidden', id: 8 } }), null);
+  assert.equal(normalizeOwnerDialog({ entity: { className: 'Channel', id: 0 } }), null);
+  assert.equal(normalizeOwnerDialog(null), null);
+});
+
+test('forward command needs an approved copy, a connected Owner and a real destination', () => {
+  const input = {
+    submission: {
+      id: 'case-1',
+      state: 'approved',
+      // The bot's private chat is never the source: the anonymous review copy is.
+      sourceChatId: '555001',
+      sourceMessageIds: ['1'],
+      stagingChatId: '-100900',
+      stagingMessageIds: ['51', '52'],
+    },
+    destination: { peerKey: 'channel:123', chatType: 'channel', active: true },
+    ownerSession: { status: 'connected', ownerUserId: '555001', hasSession: true },
+    expectedOwnerUserId: '555001',
+    now: NOW,
+  };
+  assert.deepEqual(buildForwardCommand(input), {
+    submissionId: 'case-1',
+    sourceChatId: '-100900',
+    sourcePeerKey: 'channel:900',
+    sourceMessageIds: ['51', '52'],
+    destinationPeerKey: 'channel:123',
+    destinationChatId: '-100123',
+    ownerUserId: '555001',
+  });
+
+  assertAppError(() => buildForwardCommand({ ...input, submission: { ...input.submission, state: 'pending_review' } }), 'SUBMISSION_NOT_APPROVED');
+  assertAppError(() => buildForwardCommand({ ...input, submission: { ...input.submission, state: 'published' } }), 'SUBMISSION_NOT_APPROVED');
+  // The review group can never be its own destination.
+  assertAppError(() => buildForwardCommand({ ...input, destination: { peerKey: 'channel:900', chatType: 'supergroup', active: true } }), 'FORWARD_DESTINATION_IS_SOURCE');
+  assertAppError(() => buildForwardCommand({ ...input, destination: { peerKey: 'channel:123', chatType: 'channel', active: false } }), 'FORWARD_DESTINATION_INACTIVE');
+  assertAppError(() => buildForwardCommand({ ...input, destination: { peerKey: 'channel:abc', chatType: 'channel', active: true } }), 'FORWARD_DESTINATION_INVALID');
+  assertAppError(() => buildForwardCommand({ ...input, destination: { peerKey: 'channel:123', chatType: 'bot', active: true } }), 'FORWARD_DESTINATION_INVALID');
+  assertAppError(() => buildForwardCommand({ ...input, ownerSession: { status: 'disconnected', ownerUserId: '555001', hasSession: true } }), 'OWNER_SESSION_NOT_READY');
+  assertAppError(() => buildForwardCommand({ ...input, ownerSession: { status: 'connected', ownerUserId: '555001', hasSession: false } }), 'OWNER_SESSION_NOT_READY');
+  assertAppError(() => buildForwardCommand({ ...input, ownerSession: { status: 'connected', ownerUserId: '555002', hasSession: true } }), 'OWNER_ID_MISMATCH');
+  assertAppError(() => buildForwardCommand({ ...input, expectedOwnerUserId: '555002' }), 'OWNER_ID_MISMATCH');
+  assertAppError(() => buildForwardCommand({ ...input, submission: { ...input.submission, stagingMessageIds: [] } }), 'INVALID_SOURCE_MESSAGES');
+  assertAppError(() => buildForwardCommand({ ...input, submission: { ...input.submission, stagingMessageIds: ['51', '51'] } }), 'INVALID_SOURCE_MESSAGES');
+  assertAppError(() => buildForwardCommand({ ...input, submission: { ...input.submission, stagingChatId: 'x' } }), 'INVALID_FORWARD_SOURCE');
 });

@@ -231,6 +231,19 @@
               <p class="fine-print" id="owner-password-hint"></p>
               <button class="button button-primary" id="owner-password-submit" type="submit">تأیید و تکمیل ورود</button>
             </form>
+            <div class="owner-forward" id="owner-forward">
+              <p class="fine-print known-chats-title">مقصد فوروارد با اکانت شما</p>
+              <p class="integration-copy">پیام‌های تأییدشده با اکانت لاگین‌شدهٔ شما به این چت فوروارد می‌شوند و نام فرستندهٔ اصلی و گروه بازبینی در پیام دیده نمی‌شود. تا وقتی مقصدی انتخاب نشده، رفتار قبلی (انتشار در کانال) برقرار است.</p>
+              <div class="integration-meta">
+                <div><span>مقصد فعلی</span><strong id="owner-forward-title">—</strong></div>
+              </div>
+              <div class="panel-actions">
+                <button class="button button-outline button-compact" id="owner-dialogs-load" type="button">نمایش چت‌های اکانت</button>
+                <button class="button button-outline button-danger button-compact" id="owner-forward-clear" type="button" hidden>حذف مقصد فوروارد</button>
+              </div>
+              <p class="fine-print" id="owner-dialogs-hint"></p>
+              <ul class="data-list" id="owner-dialogs-list" hidden></ul>
+            </div>
             <div class="panel-actions">
               <button class="button button-outline button-quiet" id="owner-cancel-login" type="button" hidden>لغو ورود</button>
               <button class="button button-outline button-danger" id="owner-disconnect" type="button" hidden>قطع و ابطال نشست</button>

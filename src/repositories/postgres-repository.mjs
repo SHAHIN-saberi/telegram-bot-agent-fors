@@ -1177,6 +1177,74 @@ class PostgresTransaction {
     return result.rows.map(mapKnownChat);
   }
 
+  /**
+   * The single chat the logged-in Owner account forwards approved anonymous messages
+   * to. It is not a destination binding: the target is any dialog of that account and
+   * the bot does not have to know it, so there is no known_chats row to join.
+   */
+  async getOwnerForwardDestination() {
+    const result = await this.#query(`
+      select peer_key, chat_id::text, chat_type, title, username,
+        verified_at::text, updated_at::text
+      from app_private.owner_forward_destinations where singleton_id = 1
+    `);
+    const row = result.rows[0];
+    if (!row) return null;
+    return Object.freeze({
+      peerKey: row.peer_key,
+      chatId: row.chat_id,
+      chatType: row.chat_type,
+      title: row.title,
+      username: row.username,
+      active: true,
+      verifiedAt: row.verified_at,
+      updatedAt: row.updated_at,
+    });
+  }
+
+  async upsertOwnerForwardDestination(selection) {
+    const peerKey = selection?.peerKey;
+    if (typeof peerKey !== 'string' || !/^(self|user|chat|channel):[1-9]\d{0,18}$/.test(peerKey)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const chatId = normalizeTelegramChatId(selection?.chatId);
+    if (!['self', 'private', 'group', 'supergroup', 'channel'].includes(selection?.chatType)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const actorId = requireAdminId(selection?.changedBy);
+    const verifiedAt = normalizeTimestamp(selection?.verifiedAt);
+    const title = selection?.title ?? null;
+    if (title !== null && (typeof title !== 'string' || title.length < 1 || title.length > 256)) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    const username = selection?.username ?? null;
+    if (username !== null
+        && (typeof username !== 'string' || !/^[A-Za-z0-9_]{4,32}$/.test(username))) {
+      throw new ApplicationError('INVALID_STORAGE_INPUT', 400);
+    }
+    await this.#query(`
+      insert into app_private.owner_forward_destinations (
+        singleton_id, peer_key, chat_id, chat_type, title, username, changed_by, verified_at
+      ) values (1, $1, $2::bigint, $3, $4, $5, $6::uuid, $7::timestamptz)
+      on conflict (singleton_id) do update set
+        peer_key = excluded.peer_key,
+        chat_id = excluded.chat_id,
+        chat_type = excluded.chat_type,
+        title = excluded.title,
+        username = excluded.username,
+        changed_by = excluded.changed_by,
+        verified_at = excluded.verified_at,
+        updated_at = now()
+    `, [peerKey, chatId, selection.chatType, title, username, actorId, verifiedAt]);
+  }
+
+  async clearOwnerForwardDestination() {
+    const result = await this.#query(
+      'delete from app_private.owner_forward_destinations where singleton_id = 1',
+    );
+    return result.rowCount === 1;
+  }
+
   async getDestinationBinding({ environment, purpose }) {
     if (!['staging', 'production'].includes(environment) || !['publish', 'moderation'].includes(purpose)) {
       throw new ApplicationError('INVALID_STORAGE_INPUT', 400);

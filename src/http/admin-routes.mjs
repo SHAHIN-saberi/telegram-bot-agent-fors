@@ -4,6 +4,11 @@ import { missingDiscoveryUpdates, withRequiredDiscoveryUpdates } from '../domain
 import { configureDestination } from '../services/destination-service.mjs';
 import { decideSubmissionForPanel } from '../services/submission-decision-service.mjs';
 import { createOwnerSessionService } from '../services/owner-session-service.mjs';
+import {
+  clearOwnerForwardDestination,
+  configureOwnerForwardDestination,
+  listOwnerDialogs,
+} from '../services/owner-forward-service.mjs';
 import { createOutboxDispatcher } from '../services/outbox-dispatcher.mjs';
 import { createPublisherFromEnv } from '../integrations/mtproto-publisher.mjs';
 import { createOwnerLoginStateCodec, OWNER_LOGIN_COOKIE } from '../security/owner-login-state.mjs';
@@ -34,6 +39,8 @@ const GET_ROUTES = new Set([
   '/submissions',
   '/telegram-admins',
   '/owner-session',
+  '/owner-forward-destination',
+  '/owner-dialogs',
   '/webhook',
 ]);
 const POST_ROUTES = new Set([
@@ -47,6 +54,8 @@ const POST_ROUTES = new Set([
   '/owner-session/qr/password',
   '/owner-session/cancel',
   '/owner-session/disconnect',
+  '/owner-forward-destination',
+  '/owner-forward-destination/clear',
   '/webhook/enable',
   '/webhook/disable',
   '/drain',
@@ -177,6 +186,7 @@ export function createAdminHandler({
   config,
   telegramFactory = (token) => new TelegramBotApi({ token }),
   ownerSessionService = null,
+  mtproto = null,
   env = process.env,
 } = {}) {
   if (!authService || typeof authService.requireFullSession !== 'function'
@@ -198,6 +208,14 @@ export function createAdminHandler({
     ownerServiceInstance ??= ownerSessionService
       ?? createOwnerSessionService({ repository, env });
     return ownerServiceInstance;
+  }
+
+  // The Owner-account MTProto executor (publish, forward, dialog list). Tests inject
+  // one; otherwise it is built from the environment and the Vault session on first use.
+  let mtprotoInstance = null;
+  function mtprotoExecutor() {
+    mtprotoInstance ??= mtproto ?? createPublisherFromEnv({ repository, env });
+    return mtprotoInstance;
   }
 
   return async function adminHandler(req, res) {
@@ -286,6 +304,23 @@ export function createAdminHandler({
         if (route === '/owner-session') {
           const status = await ownerService().status();
           send(res, 200, { ok: true, ownerSession: status });
+          return;
+        }
+        if (route === '/owner-forward-destination') {
+          const destination = await repository.transaction(
+            (tx) => tx.getOwnerForwardDestination(),
+          );
+          send(res, 200, { ok: true, destination });
+          return;
+        }
+        if (route === '/owner-dialogs') {
+          // The chat titles of the Owner's personal account are not panel data: a
+          // fresh Passkey confirmation is required before they are read from Telegram.
+          await authService.requireFreshStepUp(full.session);
+          const listed = await listOwnerDialogs({
+            repository, mtproto: mtprotoExecutor(), env,
+          });
+          send(res, 200, { ok: true, ...listed });
           return;
         }
         if (route === '/webhook') {
@@ -382,6 +417,26 @@ export function createAdminHandler({
         }));
         const admins = await repository.transaction((tx) => tx.listTelegramAdmins());
         send(res, 200, { ok: true, admins });
+        return;
+      }
+      if (route === '/owner-forward-destination') {
+        const body = await readJsonBody(req);
+        const destination = await configureOwnerForwardDestination({
+          actor: full.session,
+          repository,
+          mtproto: mtprotoExecutor(),
+          env,
+          peerKey: body.peerKey,
+        });
+        send(res, 200, { ok: true, destination });
+        return;
+      }
+      if (route === '/owner-forward-destination/clear') {
+        const cleared = await clearOwnerForwardDestination({
+          actor: full.session,
+          repository,
+        });
+        send(res, 200, { ok: true, cleared });
         return;
       }
       if (route === '/destinations') {
@@ -588,7 +643,7 @@ export function createAdminHandler({
         const dispatcher = createOutboxDispatcher({
           repository,
           telegramFactory,
-          mtproto: createPublisherFromEnv({ repository, env }),
+          mtproto: mtprotoExecutor(),
           env,
           config: {},
         });

@@ -256,3 +256,10 @@ button:disabled { opacity: .65; cursor: wait; }
 .owner-password { display: grid; gap: 10px; padding: 14px 0 4px; max-width: 360px; }
 .owner-password .field { margin: 0; }
 .owner-password .button { height: 45px; }
+
+/* Owner-account forward destination: the list of the logged-in account's chats. */
+.owner-forward { display: grid; gap: 10px; padding: 6px 0 2px; }
+.owner-forward .known-chats-title { margin: 14px 0 0; }
+.owner-forward .integration-copy { margin: 0; }
+.owner-forward .integration-meta { margin: 0; }
+.owner-forward .fine-print.is-warning { color: #eab556; }

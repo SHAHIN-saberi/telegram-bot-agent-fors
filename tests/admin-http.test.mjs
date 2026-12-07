@@ -1056,3 +1056,189 @@ test('owner login failures reach the panel as their own codes, never as INTERNAL
     assert.equal(Object.hasOwn(entry, 'message'), false, 'the raw message must never be logged');
   }
 });
+
+test('owner forward destination routes gate the chat list on step-up and store only a live dialog', async () => {
+  const secrets = createSessionSecrets();
+  const sessionHash = hashSessionToken(secrets.sessionToken);
+  const csrfHash = hashCsrfToken(secrets.csrfToken);
+  const session = {
+    adminId: '20000000-0000-4000-8000-000000000005',
+    username: 'operator',
+    role: 'superadmin',
+    active: true,
+    authLevel: 'full',
+    stepUpVerifiedAt: new Date().toISOString(),
+    mustRotateCredentials: false,
+    csrfTokenHash: csrfHash,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  let stepUpFresh = false;
+  let stored = null;
+  const audits = [];
+  const dialogs = [
+    { peerKey: 'channel:5897088460', chatId: '-1005897088460', chatType: 'supergroup', title: 'Kir', username: null, canSend: true },
+    { peerKey: 'channel:9998887776', chatId: '-1009998887776', chatType: 'channel', title: 'Feed', username: 'feed_channel', canSend: true },
+    { peerKey: 'self:777001', chatId: '777001', chatType: 'self', title: 'Saved', username: null, canSend: true },
+    { peerKey: 'channel:31337', chatId: '-10031337', chatType: 'supergroup', title: 'Read only', username: null, canSend: false },
+  ];
+  const listCalls = [];
+  const repository = {
+    async getAdminSession(receivedHash) {
+      return receivedHash.equals(sessionHash) ? session : null;
+    },
+    async transaction(work) {
+      return work({
+        async getOwnerSession() {
+          return { status: 'connected', ownerUserId: '777001', hasSession: true };
+        },
+        async getDestinationBinding({ environment, purpose }) {
+          assert.deepEqual({ environment, purpose }, { environment: 'staging', purpose: 'moderation' });
+          return { environment, purpose, chatId: '-1005897088460', chatType: 'supergroup', title: 'Kir', active: true };
+        },
+        async getOwnerForwardDestination() { return stored; },
+        async upsertOwnerForwardDestination(selection) { stored = { ...selection, active: true }; },
+        async clearOwnerForwardDestination() { const had = stored !== null; stored = null; return had; },
+        async appendAudit(event) { audits.push(event); },
+      });
+    },
+  };
+  const authService = {
+    async requireFullSession() {
+      return { sessionTokenHash: sessionHash, session };
+    },
+    async requireFreshStepUp() {
+      if (!stepUpFresh) throw new ApplicationError('STEP_UP_REQUIRED', 403);
+      return true;
+    },
+  };
+  const botIntegrationService = {
+    async getStatus() { return { configured: true, status: 'active', username: 'sample_bot' }; },
+  };
+  const mtproto = {
+    async publish() { throw new Error('not used'); },
+    async forward() { throw new Error('not used'); },
+    async listDialogs({ expectedOwnerUserId }) {
+      listCalls.push(expectedOwnerUserId);
+      return { ownerUserId: '777001', dialogs };
+    },
+  };
+  const handler = createAdminHandler({
+    authService, botIntegrationService, repository, config: CONFIG, mtproto, env: {},
+  });
+
+  async function invoke(method, url, { headers = {}, body } = {}) {
+    const result = {};
+    const req = { method, url, headers, body, resume() {} };
+    const res = {
+      writeHead(status, responseHeaders) { result.status = status; result.headers = responseHeaders; },
+      end(content) { result.body = content; },
+    };
+    await handler(req, res);
+    result.json = JSON.parse(result.body);
+    return result;
+  }
+
+  const cookie = `__Host-panel_session=${secrets.sessionToken}; __Host-panel_csrf=${secrets.csrfToken}`;
+  const authHeaders = {
+    origin: ORIGIN, cookie, 'content-type': 'application/json', 'x-csrf-token': secrets.csrfToken,
+  };
+
+  // The stored choice is ordinary panel state: readable with the session alone.
+  const empty = await invoke('GET', '/api/admin/owner-forward-destination', { headers: { cookie } });
+  assert.equal(empty.status, 200);
+  assert.deepEqual(empty.json, { ok: true, destination: null });
+
+  // The Owner's chat titles are not: no fresh Passkey, no Telegram call.
+  const blocked = await invoke('GET', '/api/admin/owner-dialogs', { headers: { cookie } });
+  assert.equal(blocked.status, 403);
+  assert.deepEqual(blocked.json, { error: 'STEP_UP_REQUIRED' });
+  assert.deepEqual(listCalls, []);
+
+  stepUpFresh = true;
+  const listed = await invoke('GET', '/api/admin/owner-dialogs', { headers: { cookie } });
+  assert.equal(listed.status, 200);
+  assert.equal(listed.json.ownerUserId, '777001');
+  // The review group is the source, never a target, and it is visible to the account.
+  assert.deepEqual(listed.json.dialogs.map((entry) => entry.peerKey), [
+    'channel:9998887776', 'self:777001', 'channel:31337',
+  ]);
+  assert.deepEqual(listed.json.source, {
+    configured: true, chatId: '-1005897088460', title: 'Kir', peerKey: 'channel:5897088460', available: true,
+  });
+  assert.deepEqual(listCalls, ['777001']);
+
+  const noCsrf = await invoke('POST', '/api/admin/owner-forward-destination', {
+    headers: { origin: ORIGIN, cookie, 'content-type': 'application/json' },
+    body: { peerKey: 'channel:9998887776' },
+  });
+  assert.equal(noCsrf.status, 403);
+  assert.equal(stored, null);
+
+  const chosen = await invoke('POST', '/api/admin/owner-forward-destination', {
+    headers: authHeaders, body: { peerKey: 'channel:9998887776' },
+  });
+  assert.equal(chosen.status, 200);
+  assert.equal(chosen.json.destination.peerKey, 'channel:9998887776');
+  assert.equal(chosen.json.destination.chatType, 'channel');
+  assert.equal(stored.peerKey, 'channel:9998887776');
+  assert.equal(stored.changedBy, session.adminId);
+  assert.equal(audits.at(-1).action, 'owner_forward.configure');
+
+  // A peer that is not a live dialog, one the account cannot write to, and the review
+  // group itself are refused instead of being stored.
+  for (const [peerKey, code, status] of [
+    ['channel:555', 'FORWARD_DESTINATION_NOT_FOUND', 404],
+    ['channel:31337', 'FORWARD_DESTINATION_NOT_SENDABLE', 409],
+    ['channel:5897088460', 'FORWARD_DESTINATION_NOT_FOUND', 404],
+    ['channel:abc', 'FORWARD_DESTINATION_INVALID', 400],
+  ]) {
+    const refused = await invoke('POST', '/api/admin/owner-forward-destination', {
+      headers: authHeaders, body: { peerKey },
+    });
+    assert.equal(refused.status, status, peerKey);
+    assert.deepEqual(refused.json, { error: code });
+  }
+  assert.equal(stored.peerKey, 'channel:9998887776');
+
+  const current = await invoke('GET', '/api/admin/owner-forward-destination', { headers: { cookie } });
+  assert.equal(current.json.destination.peerKey, 'channel:9998887776');
+
+  const wrongMethod = await invoke('GET', '/api/admin/owner-forward-destination/clear', { headers: { cookie } });
+  assert.equal(wrongMethod.status, 405);
+
+  const cleared = await invoke('POST', '/api/admin/owner-forward-destination/clear', {
+    headers: authHeaders, body: {},
+  });
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(cleared.json, { ok: true, cleared: true });
+  assert.equal(stored, null);
+  assert.equal(audits.at(-1).action, 'owner_forward.clear');
+
+  // A session that cannot be read, and a deployment without a usable executor, each
+  // fail closed with one explicit code instead of a bare 500.
+  async function listWith(handler) {
+    const result = {};
+    const req = {
+      method: 'GET', url: '/api/admin/owner-dialogs', headers: { cookie }, resume() {},
+    };
+    const res = {
+      writeHead(status) { result.status = status; },
+      end(content) { result.body = content; },
+    };
+    await handler(req, res);
+    result.json = JSON.parse(result.body);
+    return result;
+  }
+  const unreadableSession = await listWith(createAdminHandler({
+    authService, botIntegrationService, repository, config: CONFIG, env: {},
+  }));
+  assert.equal(unreadableSession.status, 502);
+  assert.deepEqual(unreadableSession.json, { error: 'OWNER_DIALOGS_FAILED' });
+
+  const noExecutor = await listWith(createAdminHandler({
+    authService, botIntegrationService, repository, config: CONFIG,
+    env: { TELEGRAM_API_ID: '12345678', TELEGRAM_API_HASH: 'not-a-hash' },
+  }));
+  assert.equal(noExecutor.status, 503);
+  assert.deepEqual(noExecutor.json, { error: 'OWNER_FORWARD_UNAVAILABLE' });
+});

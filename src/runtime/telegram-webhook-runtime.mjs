@@ -3,6 +3,7 @@ import { isTelegramWebhookEnabled } from '../domain/feature-flags.mjs';
 import { missingDiscoveryUpdates } from '../domain/telegram-updates.mjs';
 import { createTelegramWebhookHandler } from '../http/telegram-webhook.mjs';
 import { TelegramBotApi } from '../integrations/telegram-bot-api.mjs';
+import { createPublisherFromEnv } from '../integrations/mtproto-publisher.mjs';
 import { PostgresRepository, createPostgresPoolFromEnvironment } from '../repositories/postgres-repository.mjs';
 import { isValidTelegramWebhookSecret } from '../security/webhook-secret.mjs';
 import { processTelegramUpdate } from '../services/update-router.mjs';
@@ -11,6 +12,7 @@ import { resolveGroupAdminAssertion } from '../services/decision-actor.mjs';
 
 const INLINE_DRAIN_LIMIT = 8;
 const INLINE_DRAIN_MAX_MS = 4_000;
+const INLINE_FOLLOW_UP_MAX_MS = 3_000;
 const INLINE_DELAY_MARGIN_MS = 250;
 const INLINE_MAX_DELAY_MS = 5_000;
 const HEALTH_CACHE_MS = 30_000;
@@ -117,9 +119,12 @@ export async function createTelegramWebhookRuntime(env = process.env) {
     config: { rateLimitSecret },
     env,
     telegramFactory,
-    // The inline relay never owns an Owner session. Publishing runs through the Bot API
-    // (bot as channel admin); TELEGRAM_PUBLISH_MODE=mtproto defers to the daily cron.
-    mtproto: null,
+    // Publishing runs through the Bot API (bot as channel admin) and needs no Owner
+    // session. The executor is attached for one case only: a forward destination the
+    // Owner picked in the panel is delivered by the logged-in account, and that has to
+    // happen right after the approval — not at the daily cron. The session string is
+    // read from Vault for that single forward and never leaves the process.
+    mtproto: createPublisherFromEnv({ repository, env }),
   });
   let handler;
   try {
@@ -143,11 +148,19 @@ export async function createTelegramWebhookRuntime(env = process.env) {
       afterIngest: async (result) => {
         // A duplicate update still drains: a previous attempt may have committed its jobs
         // and then failed to answer Telegram. Draining is idempotent (leased, single writer).
+        const startedAt = Date.now();
         await dispatcher.drain({ limit: INLINE_DRAIN_LIMIT, maxMs: INLINE_DRAIN_MAX_MS });
         const waitMs = delayedDrainWaitMs(result?.jobs);
         if (waitMs > 0) {
           await new Promise((resolve) => { setTimeout(resolve, waitMs); });
           await dispatcher.drain({ limit: INLINE_DRAIN_LIMIT, maxMs: INLINE_DRAIN_MAX_MS });
+          return;
+        }
+        // An Owner-account forward is one long job: it runs past the inline budget and
+        // leaves its own follow-ups (card verdict, sender notice) behind. A short second
+        // pass flushes them in the same request instead of waiting for the daily cron.
+        if (Date.now() - startedAt > INLINE_DRAIN_MAX_MS) {
+          await dispatcher.drain({ limit: INLINE_DRAIN_LIMIT, maxMs: INLINE_FOLLOW_UP_MAX_MS });
         }
       },
     });

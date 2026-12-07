@@ -3,6 +3,7 @@ import { ApplicationError } from '../domain/errors.mjs';
 import { TelegramBotApiError } from '../integrations/telegram-bot-api.mjs';
 import { normalizePositiveTelegramId, normalizeTelegramChatId } from '../domain/telegram-updates.mjs';
 import { resolveModerationDestination, resolvePublishDestination } from '../domain/destination-config.mjs';
+import { FORWARD_UNCERTAIN } from '../domain/forward-policy.mjs';
 import { FLOW_TEXTS } from '../domain/user-flow.mjs';
 
 const MAX_ATTEMPTS = 8;
@@ -514,16 +515,106 @@ export function createOutboxDispatcher({
     return outcome('complete', { result: { messageIds: publishedIds, via: 'bot-api' } });
   }
 
+  /** Shared tail of a successful delivery: the submission becomes `published`. */
+  async function recordPublished(submission, { messageIds, sendAsPeer, result }) {
+    await repository.transaction((tx) => tx.markSubmissionPublished({
+      submissionId: submission.id,
+      messageIds,
+      sendAsPeer,
+      now: now(),
+    }));
+    await enqueue({
+      dedupeKey: `card:${submission.id}:published`,
+      jobType: 'card_update',
+      payload: {
+        submissionId: submission.id,
+        decision: 'approve',
+        byLabel: 'ناشر خودکار',
+        published: true,
+      },
+      priority: 35,
+    }).catch(() => {});
+    await enqueueUserNotice(submission.sourceUserId, `published:${submission.id}`, FLOW_TEXTS.published);
+    return outcome('complete', { result });
+  }
+
+  function floodWaitOutcome(error) {
+    const seconds = Number.parseInt(error.code.split('_').pop() ?? '', 10);
+    const waitSeconds = Number.isSafeInteger(seconds) && seconds > 0 ? seconds : 60;
+    return outcome('defer', {
+      availableAt: new Date(now().getTime() + waitSeconds * 1000),
+      lastError: error.code.slice(0, 200),
+      blocked: true,
+    });
+  }
+
+  /**
+   * Deliver the approved anonymous copy through the logged-in Owner account into the
+   * chosen chat. The forward is anonymous in the only sense that matters: Telegram is
+   * told to drop the attribution, so neither the sender nor the review group appears.
+   * An ambiguous result is never retried blindly — it becomes `uncertain` for a human.
+   */
+  async function forwardWithOwner({ submission, destination, owner }) {
+    try {
+      const forwarded = await mtproto.forward({
+        submission,
+        destination,
+        ownerSession: owner,
+        expectedOwnerUserId: owner.ownerUserId,
+        now: now(),
+      });
+      return await recordPublished(submission, {
+        messageIds: forwarded.messageIds,
+        sendAsPeer: forwarded.peerKey,
+        result: {
+          messageIds: forwarded.messageIds,
+          peerKey: forwarded.peerKey,
+          destinationChatId: forwarded.destinationChatId,
+          ownerUserId: forwarded.ownerUserId,
+          via: 'owner-forward',
+        },
+      });
+    } catch (error) {
+      if (error instanceof ApplicationError && error.code === FORWARD_UNCERTAIN) {
+        await repository.transaction(
+          (tx) => tx.markSubmissionPublishUncertain({ submissionId: submission.id, now: now() }),
+        );
+        return outcome('uncertain', { lastError: FORWARD_UNCERTAIN });
+      }
+      if (error instanceof ApplicationError && error.code.startsWith('FLOOD_WAIT')) {
+        return floodWaitOutcome(error);
+      }
+      if (error instanceof ApplicationError && error.status >= 400 && error.status < 500) {
+        // A configuration problem the Owner can fix (no write right in the target, the
+        // review group forbids forwarding, the target is gone): stay retryable and say
+        // so in the review group once.
+        await notifyReviewGroup(submission, 'forward-blocked',
+          '⚠️ فوروارد انجام نشد: اکانت Owner در چت مقصد اجازهٔ ارسال ندارد، یا گروه بازبینی اجازهٔ فوروارد پیام‌هایش را نمی‌دهد. پس از اصلاح، فوروارد دوباره خودکار تلاش می‌شود.');
+        return outcome('defer', {
+          availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
+          lastError: error.code.slice(0, 200),
+          blocked: true,
+        });
+      }
+      throw error;
+    }
+  }
+
   async function handlePublish(job) {
     validatePayload(job.payload, ['submissionId']);
     const submissionId = String(job.payload.submissionId);
     const state = await repository.transaction(async (tx) => {
       const submission = await tx.getSubmission(submissionId);
+      // A chosen Owner-account destination replaces the channel for every approved
+      // message; without one the existing publish destination is used unchanged.
+      const forwardDestination = typeof tx.getOwnerForwardDestination === 'function'
+        ? await tx.getOwnerForwardDestination()
+        : null;
       const destination = await resolvePublishDestination(tx, env);
       const owner = await tx.getOwnerSession();
-      return { submission, destination, owner };
+      return { submission, destination, forwardDestination, owner };
     });
-    const { submission, destination, owner } = state;
+    const { submission, destination, forwardDestination, owner } = state;
     if (!submission) return outcome('fail', { lastError: 'SUBMISSION_NOT_FOUND', giveUp: true });
     if (submission.state === 'published') {
       return outcome('complete', { result: { duplicate: true } });
@@ -534,29 +625,51 @@ export function createOutboxDispatcher({
     if (!['approved', 'publishing'].includes(submission.state)) {
       return outcome('fail', { lastError: `INVALID_STATE_${String(submission.state).toUpperCase()}`, giveUp: true });
     }
-    if (!destination || destination.active !== true) {
-      return outcome('defer', {
-        availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
-        lastError: 'PUBLISH_BLOCKED_DESTINATION',
-      });
-    }
-    if (!useBotApiPublish) {
+    const useOwnerForward = Boolean(forwardDestination);
+    if (useOwnerForward) {
       if (!owner || owner.status !== 'connected' || owner.hasSession !== true) {
         return outcome('defer', {
           availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
-          lastError: 'PUBLISH_BLOCKED_OWNER_SESSION',
+          lastError: 'FORWARD_BLOCKED_OWNER_SESSION',
         });
       }
-      if (!mtproto) {
+      if (!mtproto || typeof mtproto.forward !== 'function') {
+        // No Owner executor is attached to this drain (unusable MTProto credentials);
+        // the cron, the worker or the panel's drain button picks the job up.
         return outcome('defer', {
           availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
-          lastError: 'PUBLISH_BLOCKED_PUBLISHER',
+          lastError: 'FORWARD_BLOCKED_EXECUTOR',
         });
+      }
+    } else {
+      if (!destination || destination.active !== true) {
+        return outcome('defer', {
+          availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
+          lastError: 'PUBLISH_BLOCKED_DESTINATION',
+        });
+      }
+      if (!useBotApiPublish) {
+        if (!owner || owner.status !== 'connected' || owner.hasSession !== true) {
+          return outcome('defer', {
+            availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
+            lastError: 'PUBLISH_BLOCKED_OWNER_SESSION',
+          });
+        }
+        if (!mtproto) {
+          return outcome('defer', {
+            availableAt: new Date(now().getTime() + BLOCKED_PUBLISH_DELAY_MS),
+            lastError: 'PUBLISH_BLOCKED_PUBLISHER',
+          });
+        }
       }
     }
 
     if (submission.state === 'approved') {
       await repository.transaction((tx) => tx.markSubmissionPublishing({ submissionId, now: now() }));
+    }
+
+    if (useOwnerForward) {
+      return forwardWithOwner({ submission, destination: forwardDestination, owner });
     }
 
     if (useBotApiPublish) {
@@ -582,38 +695,18 @@ export function createOutboxDispatcher({
         expectedOwnerUserId: owner.ownerUserId,
         now: now(),
       });
-      await repository.transaction((tx) => tx.markSubmissionPublished({
-        submissionId,
+      return await recordPublished(submission, {
         messageIds: published.messageIds,
         sendAsPeer: published.peerId,
-        now: now(),
-      }));
-      await enqueue({
-        dedupeKey: `card:${submissionId}:published`,
-        jobType: 'card_update',
-        payload: {
-          submissionId,
-          decision: 'approve',
-          byLabel: 'ناشر خودکار',
-          published: true,
-        },
-        priority: 35,
-      }).catch(() => {});
-      await enqueueUserNotice(submission.sourceUserId, `published:${submissionId}`, FLOW_TEXTS.published);
-      return outcome('complete', { result: published });
+        result: published,
+      });
     } catch (error) {
       if (error instanceof ApplicationError && error.code === 'PUBLISH_UNCERTAIN') {
         await repository.transaction((tx) => tx.markSubmissionPublishUncertain({ submissionId, now: now() }));
         return outcome('uncertain', { lastError: 'PUBLISH_UNCERTAIN' });
       }
       if (error instanceof ApplicationError && error.code.startsWith('FLOOD_WAIT')) {
-        const seconds = Number.parseInt(error.code.split('_').pop() ?? '', 10);
-        const waitSeconds = Number.isSafeInteger(seconds) && seconds > 0 ? seconds : 60;
-        return outcome('defer', {
-          availableAt: new Date(now().getTime() + waitSeconds * 1000),
-          lastError: error.code.slice(0, 200),
-          blocked: true,
-        });
+        return floodWaitOutcome(error);
       }
       if (error instanceof ApplicationError && error.status >= 400 && error.status < 500) {
         return outcome('defer', {

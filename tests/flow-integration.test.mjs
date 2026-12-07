@@ -2,7 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '@electric-sql/pglite';
-import { runCoreMigration, runFlowMigration, runRuntimeRoleMigration } from '../db/migrate.mjs';
+import {
+  runCoreMigration,
+  runFlowMigration,
+  runOwnerForwardMigration,
+  runRuntimeRoleMigration,
+} from '../db/migrate.mjs';
 import { PostgresRepository } from '../src/repositories/postgres-repository.mjs';
 import { createTelegramWebhookSecret } from '../src/security/webhook-secret.mjs';
 import { processTelegramUpdate } from '../src/services/update-router.mjs';
@@ -12,6 +17,7 @@ import { TelegramBotApiError } from '../src/integrations/telegram-bot-api.mjs';
 const CORE_URL = new URL('../db/migrations/202612010001_core.sql', import.meta.url);
 const ROLE_URL = new URL('../db/migrations/202612010002_runtime_role.sql', import.meta.url);
 const FLOW_URL = new URL('../db/migrations/202612010003_flow.sql', import.meta.url);
+const OWNER_FORWARD_URL = new URL('../db/migrations/202612070001_owner_forward.sql', import.meta.url);
 const NOW = new Date('2026-12-01T12:00:00.000Z');
 const CLOCK = () => new Date(NOW.getTime() + 5_000);
 const RATE_LIMIT_SECRET = 'flow_rate_limit_secret_value_0123456789';
@@ -112,13 +118,15 @@ async function setupDatabase() {
     query(sql, parameters = []) {
       const isMigration = sql.includes('create schema if not exists app_private;')
         || sql.includes('create role telegram_panel_runtime login')
-        || sql.includes("values ('202612010003_flow'");
+        || sql.includes("values ('202612010003_flow'")
+        || sql.includes("values ('202612070001_owner_forward'");
       return isMigration && parameters.length === 0 ? db.exec(sql) : db.query(sql, parameters);
     },
   };
   await runCoreMigration(migrationClient, await readFile(CORE_URL, 'utf8'));
   await runRuntimeRoleMigration(migrationClient, await readFile(ROLE_URL, 'utf8'), 'R'.repeat(48));
   await runFlowMigration(migrationClient, await readFile(FLOW_URL, 'utf8'));
+  await runOwnerForwardMigration(migrationClient, await readFile(OWNER_FORWARD_URL, 'utf8'));
   return db;
 }
 

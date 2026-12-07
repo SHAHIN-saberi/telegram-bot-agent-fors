@@ -87,7 +87,19 @@ const errorText = new Map([
   ['WEBHOOK_REGISTRATION_FAILED', 'تلگرام Webhook را ثبت نکرد؛ کمی بعد دوباره تلاش کنید.'],
   ['SEND_AS_CHANNEL_REQUIRED', 'ارسال به‌عنوان کانال تأیید نشد؛ مقصد را بررسی کنید.'],
   ['PUBLISH_BLOCKED_DESTINATION', 'مقصد انتشار فعال نیست؛ وضعیت صف را بررسی کنید.'],
-  ['PUBLISH_BLOCKED_OWNER_SESSION', 'نشست مالک برای انتشار وصل نیست.'],
+  ['PUBLISH_BLOCKED_OWNER_SESSION', 'نشست مالک وصل نیست؛ ابتدا با کد QR وارد شوید.'],
+  ['OWNER_SESSION_NOT_CONNECTED', 'نشست مالک وصل نیست؛ ابتدا با کد QR وارد شوید.'],
+  ['OWNER_FORWARD_UNAVAILABLE', 'فوروارد با اکانت مالک در دسترس نیست؛ تنظیمات MTProto را بررسی کنید.'],
+  ['OWNER_DIALOGS_FAILED', 'فهرست چت‌های اکانت از تلگرام خوانده نشد؛ کمی بعد دوباره تلاش کنید.'],
+  ['FORWARD_DESTINATION_INVALID', 'مقصد انتخاب‌شده معتبر نیست.'],
+  ['FORWARD_DESTINATION_NOT_FOUND', 'این چت دیگر در فهرست چت‌های اکانت شما نیست؛ فهرست را دوباره بازخوانی کنید.'],
+  ['FORWARD_DESTINATION_NOT_SENDABLE', 'اکانت شما در این چت اجازهٔ ارسال پیام ندارد.'],
+  ['FORWARD_DESTINATION_IS_SOURCE', 'گروه بازبینی نمی‌تواند مقصد فوروارد باشد.'],
+  ['FORWARD_REJECTED', 'تلگرام فوروارد را نپذیرفت؛ دسترسی اکانت در چت مقصد یا تنظیمات گروه بازبینی را بررسی کنید.'],
+  ['FORWARD_PREFLIGHT_FAILED', 'پیش‌نیازهای فوروارد تأیید نشد؛ پرونده در صف می‌ماند و دوباره تلاش می‌شود.'],
+  ['FORWARD_UNCERTAIN', 'نتیجهٔ فوروارد نامطمئن است؛ وضعیت را در تلگرام بررسی کنید.'],
+  ['FORWARD_BLOCKED_OWNER_SESSION', 'نشست مالک برای فوروارد وصل نیست.'],
+  ['FORWARD_BLOCKED_EXECUTOR', 'فوروارد با اکانت مالک در این مسیر در دسترس نیست؛ صف در زمان دیگری پردازش می‌شود.'],
   ['PUBLISH_BLOCKED_PUBLISHER', 'منتشر MTProto در دسترس نیست.'],
   ['PUBLISH_UNCERTAIN', 'نتیجهٔ انتشار نامطمئن است؛ وضعیت را در تلگرام بررسی کنید.'],
   ['ADMIN_SELF_REMOVAL_FORBIDDEN', 'نمی‌توانید دسترسی خودتان را حذف کنید.'],
@@ -779,6 +791,13 @@ const STATE_LABELS = {
 };
 const PURPOSE_LABELS = { moderation: 'بازبینی', publish: 'انتشار' };
 const CHAT_TYPE_LABELS = { group: 'گروه', supergroup: 'سوپرگروه', channel: 'کانال' };
+const OWNER_DIALOG_TYPE_LABELS = {
+  self: 'پیام‌های ذخیره‌شده',
+  private: 'چت خصوصی',
+  group: 'گروه',
+  supergroup: 'سوپرگروه',
+  channel: 'کانال',
+};
 const BOT_STATUS_LABELS = {
   creator: 'سازنده',
   administrator: 'ادمین',
@@ -866,6 +885,143 @@ async function refreshKnownChats() {
     listFailure(list, error);
   }
 }
+
+/* ---------- Owner-account forward destination ---------- */
+
+let ownerForwardDestination = null;
+let ownerDialogsSnapshot = null;
+
+function ownerDialogName(dialog) {
+  if (dialog.chatType === 'self') return 'پیام‌های ذخیره‌شده';
+  return dialog.title || dialog.username || 'بدون عنوان';
+}
+
+async function refreshOwnerForwardDestination() {
+  const title = document.getElementById('owner-forward-title');
+  const clear = document.getElementById('owner-forward-clear');
+  try {
+    const result = await api('/api/admin/owner-forward-destination');
+    ownerForwardDestination = result.destination ?? null;
+  } catch (error) {
+    ownerForwardDestination = null;
+    title.textContent = 'قابل‌خواندن نیست';
+    clear.hidden = true;
+    return;
+  }
+  const destination = ownerForwardDestination;
+  clear.hidden = !destination;
+  title.textContent = destination
+    ? `${ownerDialogName(destination)} · ${OWNER_DIALOG_TYPE_LABELS[destination.chatType] ?? destination.chatType}`
+    : 'انتخاب نشده (ارسال طبق تنظیم قبلی)';
+}
+
+function renderOwnerDialogs(result) {
+  const list = document.getElementById('owner-dialogs-list');
+  const hint = document.getElementById('owner-dialogs-hint');
+  const dialogs = Array.isArray(result.dialogs) ? result.dialogs : [];
+  const source = result.source ?? {};
+  list.hidden = false;
+  hint.className = 'fine-print';
+  if (source.configured && source.available === false) {
+    hint.className = 'fine-print is-warning';
+    hint.textContent = `اکانت شما به گروه بازبینی (${source.title || source.chatId}) دسترسی ندارد؛ تا وقتی عضو آن نباشید هیچ پیامی فوروارد نمی‌شود.`;
+  } else if (!source.configured) {
+    hint.className = 'fine-print is-warning';
+    hint.textContent = 'گروه بازبینی هنوز در «مقاصد ارسال» ثبت نشده است؛ ابتدا آن را با نقش moderation ذخیره کنید.';
+  } else {
+    hint.textContent = `مبدأ فوروارد: گروه بازبینی «${source.title || source.chatId}». مقصد را از فهرست زیر انتخاب کنید.`;
+  }
+  if (dialogs.length === 0) {
+    list.replaceChildren(el('li', 'data-empty', 'هیچ چتی برای فوروارد پیدا نشد.'));
+    return;
+  }
+  const selectedKey = ownerForwardDestination?.peerKey ?? null;
+  list.replaceChildren(...dialogs.map((dialog) => {
+    const row = el('li');
+    const main = el('div', 'data-main');
+    const meta = [
+      OWNER_DIALOG_TYPE_LABELS[dialog.chatType] ?? dialog.chatType,
+      dialog.username ? `@${dialog.username}` : null,
+      dialog.canSend === false ? 'امکان ارسال ندارد' : null,
+    ].filter(Boolean).join(' · ');
+    main.append(el('strong', null, ownerDialogName(dialog)), el('span', 'data-meta', meta));
+    const actions = el('div', 'data-actions');
+    const pick = el('button', 'button button-primary button-compact',
+      dialog.peerKey === selectedKey ? 'انتخاب‌شده' : 'انتخاب');
+    pick.type = 'button';
+    pick.disabled = dialog.canSend === false;
+    pick.addEventListener('click', () => { void chooseOwnerForwardDestination(dialog, pick); });
+    actions.append(pick);
+    row.append(main, actions);
+    return row;
+  }));
+}
+
+async function loadOwnerDialogs() {
+  const list = document.getElementById('owner-dialogs-list');
+  const button = document.getElementById('owner-dialogs-load');
+  setBusy(button, true, 'در حال خواندن…');
+  try {
+    let result;
+    try {
+      // The server answers 403 STEP_UP_REQUIRED on purpose: the chat titles of the
+      // Owner's personal account are not panel data, so a fresh Passkey is required.
+      result = await api('/api/admin/owner-dialogs', { autoStepUp: false });
+    } catch (error) {
+      if (error.code !== 'STEP_UP_REQUIRED') throw error;
+      showToast('برای دیدن چت‌های اکانت، Passkey را دوباره تأیید کنید.');
+      await performStepUp();
+      result = await api('/api/admin/owner-dialogs', { autoStepUp: false });
+    }
+    ownerDialogsSnapshot = result;
+    renderOwnerDialogs(result);
+  } catch (error) {
+    ownerDialogsSnapshot = null;
+    list.hidden = false;
+    listFailure(list, error);
+  } finally {
+    setBusy(button, false, 'نمایش چت‌های اکانت');
+  }
+}
+
+async function chooseOwnerForwardDestination(dialog, button) {
+  setBusy(button, true, 'در حال ثبت…');
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/owner-forward-destination', {
+      method: 'POST',
+      body: { peerKey: dialog.peerKey },
+    });
+    showToast('مقصد فوروارد ثبت شد.');
+    await refreshOwnerForwardDestination();
+    if (ownerDialogsSnapshot) renderOwnerDialogs(ownerDialogsSnapshot);
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'انتخاب');
+  }
+}
+
+document.getElementById('owner-dialogs-load').addEventListener('click', () => {
+  void loadOwnerDialogs();
+});
+
+document.getElementById('owner-forward-clear').addEventListener('click', async (event) => {
+  if (!window.confirm('مقصد فوروارد حذف شود؟ پیام‌های تأییدشده دوباره طبق تنظیم قبلی منتشر می‌شوند.')) return;
+  const button = event.currentTarget;
+  setBusy(button, true, 'در حال حذف…');
+  try {
+    await ensureFreshStepUp();
+    await api('/api/admin/owner-forward-destination/clear', { method: 'POST', body: {} });
+    showToast('مقصد فوروارد حذف شد.');
+  } catch (error) {
+    showToast(describeError(error), true);
+  } finally {
+    setBusy(button, false, 'حذف مقصد فوروارد');
+  }
+  await refreshOwnerForwardDestination();
+  if (ownerDialogsSnapshot) renderOwnerDialogs(ownerDialogsSnapshot);
+});
 
 async function refreshSubmissions() {
   const list = document.getElementById('submissions-list');
@@ -1318,6 +1474,7 @@ async function refreshOperations() {
     refreshSubmissions().catch(() => {}),
     refreshTelegramAdmins().catch(() => {}),
     refreshOwnerSession().catch(() => {}),
+    refreshOwnerForwardDestination().catch(() => {}),
   ]);
 }
 

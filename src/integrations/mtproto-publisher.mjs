@@ -2,6 +2,11 @@ import { createHash } from 'node:crypto';
 import { ApplicationError } from '../domain/errors.mjs';
 import { buildPublishCommand, PUBLISH_UNCERTAIN } from '../domain/publish-policy.mjs';
 import {
+  buildForwardCommand,
+  FORWARD_UNCERTAIN,
+  normalizeOwnerDialog,
+} from '../domain/forward-policy.mjs';
+import {
   MTPROTO_TIMEOUTS,
   createGramJsClient,
   mtprotoUserId,
@@ -68,13 +73,88 @@ async function resolveInputPeer(client, chatId) {
 }
 
 /**
+ * Telegram refusals that prove nothing was forwarded. The destination is resolved from
+ * the live dialog list right before the call, so these are configuration problems the
+ * Owner can fix (no posting right, protected content in the review group, a peer that
+ * is gone) — never an ambiguous result that must be frozen for manual review.
+ */
+const FORWARD_DEFINITE_ERRORS = new Set([
+  'CHAT_WRITE_FORBIDDEN',
+  'CHAT_ADMIN_REQUIRED',
+  'CHAT_FORBIDDEN',
+  'CHAT_RESTRICTED',
+  'CHAT_GUEST_SEND_FORBIDDEN',
+  'CHANNEL_PRIVATE',
+  'CHANNEL_INVALID',
+  'FORWARD_MESSAGES_FORBIDDEN',
+  'PEER_ID_INVALID',
+  'USER_IS_BLOCKED',
+  'USER_DEACTIVATED',
+  'USER_RESTRICTED',
+]);
+
+function mapForwardError(error) {
+  if (error instanceof ApplicationError) return error;
+  const message = rpcMessage(error);
+  if (message) {
+    const flood = /^FLOOD_WAIT_(\d+)$/.exec(message);
+    if (flood) return publishError(`FLOOD_WAIT_${flood[1]}`, 429);
+    if (FORWARD_DEFINITE_ERRORS.has(message)) return publishError('FORWARD_REJECTED', 409);
+    if (['MSG_ID_INVALID', 'MSG_ID_EMPTY'].includes(message) || message.includes('TIMEOUT')) {
+      return publishError(FORWARD_UNCERTAIN, 409);
+    }
+  }
+  return publishError(FORWARD_UNCERTAIN, 409);
+}
+
+/** Nothing has been sent yet, so an unexplained failure stays retryable. */
+function mapForwardPreflightError(error) {
+  if (error instanceof ApplicationError) return error;
+  return publishError('FORWARD_PREFLIGHT_FAILED', 503);
+}
+
+function mapDialogError(error) {
+  if (error instanceof ApplicationError) return error;
+  return publishError('OWNER_DIALOGS_FAILED', 502);
+}
+
+/**
+ * The dialogs of the logged-in account, one network call per chunk. The bound keeps a
+ * silent socket from outliving the request (a serverless function has no other guard).
+ */
+async function loadDialogs(client, limit) {
+  if (typeof client.getDialogs !== 'function') throw publishError('OWNER_DIALOGS_FAILED', 503);
+  const bounded = Number.isSafeInteger(limit) ? Math.min(Math.max(limit, 1), 200) : 100;
+  const dialogs = await settleWithin(
+    Promise.resolve(client.getDialogs({ limit: bounded })),
+    MTPROTO_TIMEOUTS.invokeMs * 2,
+    'OWNER_DIALOGS_FAILED',
+  );
+  return Array.isArray(dialogs) ? dialogs : [];
+}
+
+/** The InputPeer of a dialog that is already in hand, without a second lookup. */
+async function inputPeerOf(client, dialog, chatId) {
+  if (dialog?.inputEntity) return dialog.inputEntity;
+  if (dialog?.entity && typeof client.getInputEntity === 'function') {
+    try {
+      return await client.getInputEntity(dialog.entity);
+    } catch {
+      // Fall through to the numeric resolution below.
+    }
+  }
+  return resolveInputPeer(client, chatId);
+}
+
+/**
  * Deterministic Telegram random_id values: stable per (submission, media index)
  * so a retry after an ambiguous result reuses the same ids and Telegram
- * deduplicates the duplicate forward instead of posting twice.
+ * deduplicates the duplicate forward instead of posting twice. The kind keeps the
+ * publish and the owner-forward namespaces apart.
  */
-function randomIdFor(submissionId, index) {
+function randomIdFor(submissionId, index, kind = 'publish') {
   const digest = createHash('sha256')
-    .update(`publish:${submissionId}:${index}`)
+    .update(`${kind}:${submissionId}:${index}`)
     .digest('hex');
   const raw = BigInt(`0x${digest.slice(0, 16)}`);
   return raw >= (1n << 63n) ? raw - (1n << 64n) : raw;
@@ -301,6 +381,142 @@ export function createMtprotoPublisher({
         peerId: command.sendAsPeerId,
         sendAsVerifiedAt: nowMs,
         ownerUserId: meId,
+      });
+    },
+
+    /**
+     * The chats of the logged-in account, for the panel's forward-destination list.
+     * Read-only: nothing is sent, no message text or member list leaves this call —
+     * only the display facts the panel renders. The Owner identity is re-proved on
+     * every call, so a rotated session cannot list another account's dialogs.
+     */
+    async listDialogs({ expectedOwnerUserId, limit = 200 } = {}) {
+      let client;
+      try {
+        client = await loadClient();
+      } catch (error) {
+        // A storage or session failure must reach the panel as its own code.
+        throw mapDialogError(error);
+      }
+      let me;
+      let dialogs;
+      try {
+        me = await settleWithin(client.getMe(), MTPROTO_TIMEOUTS.invokeMs, 'OWNER_DIALOGS_FAILED');
+        const meId = mtprotoUserId(me?.id);
+        if (!meId || !expectedOwnerUserId || meId !== String(expectedOwnerUserId)) {
+          await resetClient();
+          throw publishError('PUBLISH_BLOCKED_OWNER_SESSION', 409);
+        }
+        dialogs = await loadDialogs(client, limit);
+      } catch (error) {
+        throw mapDialogError(error);
+      }
+      const entries = dialogs.map((dialog) => normalizeOwnerDialog(dialog)).filter((entry) => entry !== null);
+      return Object.freeze({ ownerUserId: mtprotoUserId(me.id), dialogs: Object.freeze(entries) });
+    },
+
+    /**
+     * Forward the anonymous review-group copy to a chat of the logged-in account.
+     * Contract (fail-closed):
+     *  - the shared `buildForwardCommand` guard re-checks state, source and Owner
+     *    session identity BEFORE anything is sent;
+     *  - the destination must still be one of the account's dialogs and still be
+     *    writable, re-read live on every forward — a stale choice is refused;
+     *  - `dropAuthor` hides where the copy came from, so neither the sender nor the
+     *    review group is revealed; the message is posted by the Owner account;
+     *  - an ambiguous transport result raises FORWARD_UNCERTAIN (the outbox keeps the
+     *    job as `uncertain` for human verification), never a silent duplicate.
+     */
+    async forward({
+      submission, destination, ownerSession, expectedOwnerUserId, now: nowArg,
+    }) {
+      if (!submission || !destination) throw publishError('FORWARD_DESTINATION_INVALID', 503);
+      const nowMs = nowArg instanceof Date ? nowArg.getTime() : (nowArg ?? now().getTime());
+      let client;
+      try {
+        client = await loadClient();
+      } catch (error) {
+        // Nothing has been sent: the failure is definite and the job stays retryable.
+        throw mapForwardPreflightError(error);
+      }
+      const { Api } = await import('telegram/tl/index.js');
+
+      let me;
+      let command;
+      let sourcePeer;
+      let destinationPeer;
+      try {
+        // 1) Prove the live session belongs to the expected Owner account.
+        me = await settleWithin(client.getMe(), MTPROTO_TIMEOUTS.invokeMs, 'FORWARD_PREFLIGHT_FAILED', 503);
+        const meId = mtprotoUserId(me?.id);
+        if (!meId || !expectedOwnerUserId || meId !== String(expectedOwnerUserId)) {
+          await resetClient();
+          throw publishError('FORWARD_BLOCKED_OWNER_SESSION', 409);
+        }
+
+        // 2) The shared fail-closed guard, before any dialog is read or anything is sent.
+        command = buildForwardCommand({
+          submission,
+          destination,
+          ownerSession,
+          expectedOwnerUserId,
+          now: nowMs,
+        });
+
+        // 3) Both peers come from the account's live dialogs. A destination that is no
+        //    longer a dialog (left, deleted, never existed) is refused, not guessed.
+        const dialogs = await loadDialogs(client, 200);
+        const byPeerKey = new Map();
+        for (const dialog of dialogs) {
+          const entry = normalizeOwnerDialog(dialog);
+          if (entry !== null && !byPeerKey.has(entry.peerKey)) byPeerKey.set(entry.peerKey, { dialog, entry });
+        }
+        const target = byPeerKey.get(command.destinationPeerKey);
+        if (!target) throw publishError('FORWARD_DESTINATION_NOT_FOUND', 409);
+        if (target.entry.canSend === false) throw publishError('FORWARD_DESTINATION_NOT_SENDABLE', 409);
+        destinationPeer = await inputPeerOf(client, target.dialog, command.destinationChatId);
+        const source = byPeerKey.get(command.sourcePeerKey);
+        sourcePeer = source
+          ? await inputPeerOf(client, source.dialog, command.sourceChatId)
+          : await resolveInputPeer(client, command.sourceChatId);
+      } catch (error) {
+        throw mapForwardPreflightError(error);
+      }
+      const meId = String(me.id);
+
+      // 4) Forward as the Owner account with attribution dropped. Stable random ids
+      //    make an ambiguous retry idempotent server-side.
+      const messageIdsToForward = command.sourceMessageIds.map(Number);
+      const randomIds = command.sourceMessageIds.map(
+        (_, index) => randomIdFor(submission.id, index, 'forward'),
+      );
+      let result;
+      try {
+        result = await settleWithin(
+          client.invoke(new Api.messages.ForwardMessages({
+            fromPeer: sourcePeer,
+            id: messageIdsToForward,
+            randomId: randomIds,
+            toPeer: destinationPeer,
+            dropAuthor: true,
+          })),
+          MTPROTO_TIMEOUTS.invokeMs * 2,
+          FORWARD_UNCERTAIN,
+          409,
+        );
+      } catch (error) {
+        throw mapForwardError(error);
+      }
+      const forwardedIds = collectMessageIds(result, messageIdsToForward.length);
+      if (!forwardedIds || forwardedIds.length === 0) {
+        throw publishError(FORWARD_UNCERTAIN, 409);
+      }
+      return Object.freeze({
+        messageIds: forwardedIds,
+        peerKey: command.destinationPeerKey,
+        destinationChatId: command.destinationChatId,
+        ownerUserId: meId,
+        forwardedAt: nowMs,
       });
     },
 

@@ -9,11 +9,13 @@ export const CORE_MIGRATION_VERSION = '202612010001_core';
 export const RUNTIME_ROLE_MIGRATION_VERSION = '202612010002_runtime_role';
 export const FLOW_MIGRATION_VERSION = '202612010003_flow';
 export const DRAIN_CRON_MIGRATION_VERSION = '202612020001_drain_cron';
+export const OWNER_FORWARD_MIGRATION_VERSION = '202612070001_owner_forward';
 const SUPPORTED_MIGRATION_VERSIONS = new Set([
   CORE_MIGRATION_VERSION,
   RUNTIME_ROLE_MIGRATION_VERSION,
   FLOW_MIGRATION_VERSION,
   DRAIN_CRON_MIGRATION_VERSION,
+  OWNER_FORWARD_MIGRATION_VERSION,
 ]);
 const ADVISORY_LOCK_ID = '72819430001234';
 const CHECKSUM_PLACEHOLDER = '__MIGRATION_SHA256__';
@@ -21,6 +23,7 @@ const MIGRATION_PATH = new URL('./migrations/202612010001_core.sql', import.meta
 const RUNTIME_ROLE_MIGRATION_PATH = new URL('./migrations/202612010002_runtime_role.sql', import.meta.url);
 const FLOW_MIGRATION_PATH = new URL('./migrations/202612010003_flow.sql', import.meta.url);
 const DRAIN_CRON_MIGRATION_PATH = new URL('./migrations/202612020001_drain_cron.sql', import.meta.url);
+const OWNER_FORWARD_MIGRATION_PATH = new URL('./migrations/202612070001_owner_forward.sql', import.meta.url);
 
 function migrationError(code = 'MIGRATION_DATABASE_ERROR') {
   return new ApplicationError(code, 503);
@@ -336,6 +339,17 @@ export async function runDrainCronMigration(client, template) {
   });
 }
 
+/**
+ * Apply the Owner-account forward destination table. It needs only the core schema and
+ * the runtime role, so it does not wait for the pg_cron/pg_net scheduler migration.
+ */
+export async function runOwnerForwardMigration(client, template) {
+  return runIncrementalMigration(client, template, {
+    version: OWNER_FORWARD_MIGRATION_VERSION,
+    requiredVersions: [CORE_MIGRATION_VERSION, RUNTIME_ROLE_MIGRATION_VERSION],
+  });
+}
+
 async function main(arguments_) {
   if (arguments_.includes('--help')) {
     console.log('Dry run: npm run db:migrate. Apply only with --apply, MIGRATION_APPROVAL=telegram-bot-poc, MIGRATION_DATABASE_URL, and (on first role setup) PANEL_DATABASE_RUNTIME_PASSWORD. The drain cron migration also needs the pg_cron and pg_net extensions enabled in Supabase.');
@@ -359,6 +373,7 @@ async function main(arguments_) {
   const runtimeRoleTemplate = await readFile(RUNTIME_ROLE_MIGRATION_PATH, 'utf8');
   const flowTemplate = await readFile(FLOW_MIGRATION_PATH, 'utf8');
   const drainCronTemplate = await readFile(DRAIN_CRON_MIGRATION_PATH, 'utf8');
+  const ownerForwardTemplate = await readFile(OWNER_FORWARD_MIGRATION_PATH, 'utf8');
   const pool = await createPostgresPoolFromEnvironment({
     ...process.env,
     DATABASE_URL: migrationDatabaseUrl,
@@ -369,6 +384,8 @@ async function main(arguments_) {
     const coreOutcome = await runCoreMigration(client, template);
     const runtimeRoleOutcome = await runRuntimeRoleMigration(client, runtimeRoleTemplate, runtimePassword);
     const flowOutcome = await runFlowMigration(client, flowTemplate);
+    // Before the scheduler migration: it needs extensions that may still be missing.
+    const ownerForwardOutcome = await runOwnerForwardMigration(client, ownerForwardTemplate);
     const drainCronOutcome = await runDrainCronMigration(client, drainCronTemplate);
     console.log(coreOutcome === 'applied'
       ? 'Core migration applied.'
@@ -379,6 +396,9 @@ async function main(arguments_) {
     console.log(flowOutcome === 'applied'
       ? 'Flow migration applied.'
       : 'Flow migration already applied with matching checksum.');
+    console.log(ownerForwardOutcome === 'applied'
+      ? 'Owner forward destination migration applied.'
+      : 'Owner forward destination migration already applied with matching checksum.');
     console.log(drainCronOutcome === 'applied'
       ? 'Drain cron migration applied. Store the CRON_SECRET and schedule the job next.'
       : 'Drain cron migration already applied with matching checksum.');

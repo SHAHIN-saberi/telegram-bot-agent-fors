@@ -1360,3 +1360,250 @@ test('a client that never really connected or never answers fails fast with its 
     console.error = originalError;
   }
 });
+
+/* ---------- Owner-account forward (destination list + delivery) ---------- */
+
+function dialogFixtures() {
+  return [
+    {
+      title: 'Kir',
+      inputEntity: { className: 'InputPeerChannel', channelId: '2223334445', accessHash: '1' },
+      entity: { className: 'Channel', id: 2223334445, megagroup: true },
+    },
+    {
+      title: 'Feed',
+      inputEntity: { className: 'InputPeerChannel', channelId: '9998887776', accessHash: '2' },
+      entity: {
+        className: 'Channel', id: 9998887776, broadcast: true, username: 'feed_channel',
+        adminRights: { postMessages: true },
+      },
+    },
+    {
+      title: 'Saved',
+      inputEntity: { className: 'InputPeerSelf' },
+      entity: { className: 'User', id: 777001, isSelf: true },
+    },
+    {
+      title: 'A friend',
+      inputEntity: { className: 'InputPeerUser', userId: '4242', accessHash: '3' },
+      entity: { className: 'User', id: 4242 },
+    },
+    {
+      title: 'Read only',
+      inputEntity: { className: 'InputPeerChannel', channelId: '31337', accessHash: '4' },
+      entity: { className: 'Channel', id: 31337, megagroup: true, bannedRights: { sendMessages: true } },
+    },
+    { title: 'Gone', entity: { className: 'ChannelForbidden', id: 99 } },
+  ];
+}
+
+function forwardFixture() {
+  return {
+    submission: {
+      id: '55555555-5555-4555-8555-555555555555',
+      state: 'publishing',
+      sourceChatId: '555001',
+      sourceMessageIds: ['42'],
+      stagingChatId: '-1002223334445',
+      stagingMessageIds: ['55'],
+      contentKind: 'text',
+    },
+    destination: { peerKey: 'channel:9998887776', chatType: 'channel', active: true },
+    ownerSession: { status: 'connected', ownerUserId: OWNER_ID, hasSession: true },
+    expectedOwnerUserId: OWNER_ID,
+  };
+}
+
+function makeForwarder(client, session = {
+  status: 'connected', ownerUserId: OWNER_ID, sessionString: 'stored-session',
+}) {
+  return createMtprotoPublisher({
+    apiId: API_ID,
+    apiHash: API_HASH,
+    sessionLoader: async () => session,
+    clientFactory: async () => client,
+  });
+}
+
+test('owner dialog list is read-only, identity-checked and carries no message content', async () => {
+  const dialogs = dialogFixtures();
+  const client = createFakeClient({ async getDialogs() { return dialogs; } });
+  const listed = await makeForwarder(client).listDialogs({ expectedOwnerUserId: OWNER_ID });
+  assert.equal(listed.ownerUserId, OWNER_ID);
+  assert.deepEqual(listed.dialogs.map((entry) => entry.peerKey), [
+    'channel:2223334445', 'channel:9998887776', 'self:777001', 'user:4242', 'channel:31337',
+  ]);
+  assert.deepEqual(listed.dialogs[1], {
+    peerKey: 'channel:9998887776',
+    chatId: '-1009998887776',
+    chatType: 'channel',
+    title: 'Feed',
+    username: 'feed_channel',
+    canSend: true,
+  });
+  assert.equal(listed.dialogs[4].canSend, false, 'a restricted member cannot be a destination');
+  // The forbidden peer is dropped, and nothing but display facts leaves the call.
+  assert.equal(JSON.stringify(listed).includes('accessHash'), false);
+
+  const wrongOwner = createFakeClient({ async getDialogs() { return dialogs; } });
+  await assert.rejects(
+    () => makeForwarder(wrongOwner).listDialogs({ expectedOwnerUserId: '424242' }),
+    (error) => error.code === 'PUBLISH_BLOCKED_OWNER_SESSION',
+  );
+
+  const noDialogs = createFakeClient({ getDialogs: undefined });
+  await assert.rejects(
+    () => makeForwarder(noDialogs).listDialogs({ expectedOwnerUserId: OWNER_ID }),
+    (error) => error.code === 'OWNER_DIALOGS_FAILED',
+  );
+
+  const broken = createFakeClient({ async getDialogs() { throw new Error('network down'); } });
+  await assert.rejects(
+    () => makeForwarder(broken).listDialogs({ expectedOwnerUserId: OWNER_ID }),
+    (error) => error.code === 'OWNER_DIALOGS_FAILED' && error.status === 502,
+  );
+});
+
+test('owner forward posts as the Owner account with attribution dropped and no send-as', async () => {
+  const dialogs = dialogFixtures();
+  const seen = [];
+  const client = createFakeClient({
+    async getDialogs() { return dialogs; },
+    async invoke(request) {
+      seen.push(request);
+      if (request.className === 'messages.ForwardMessages') {
+        return {
+          className: 'Updates',
+          updates: [{ className: 'UpdateNewMessage', message: { className: 'Message', id: 987654 } }],
+        };
+      }
+      throw new Error(`unexpected ${request.className}`);
+    },
+  });
+  const result = await makeForwarder(client).forward({ ...forwardFixture(), now: 1_764_600_000_000 });
+  assert.deepEqual(result.messageIds, [987654]);
+  assert.equal(result.peerKey, 'channel:9998887776');
+  assert.equal(result.destinationChatId, '-1009998887776');
+  assert.equal(result.ownerUserId, OWNER_ID);
+  assert.equal(result.forwardedAt, 1_764_600_000_000);
+
+  const forward = seen.find((request) => request.className === 'messages.ForwardMessages');
+  assert.ok(forward);
+  // Anonymous in the only sense that matters: neither the sender nor the review group
+  // is revealed, and the message is posted by the logged-in account itself.
+  assert.equal(forward.dropAuthor, true);
+  assert.equal(forward.sendAs, undefined);
+  assert.equal(forward.fromPeer, dialogs[0].inputEntity, 'the review-group copy is the source');
+  assert.equal(forward.toPeer, dialogs[1].inputEntity);
+  assert.deepEqual(forward.id, [55]);
+  assert.equal(typeof forward.randomId[0], 'bigint');
+  // No peer was resolved by numeric id: both came from the live dialog list.
+  assert.deepEqual(client.resolvedPeers, []);
+});
+
+test('owner forward fails closed before sending when the choice or the session is wrong', async () => {
+  const dialogs = dialogFixtures();
+  const sent = [];
+  function client() {
+    return createFakeClient({
+      async getDialogs() { return dialogs; },
+      async invoke(request) {
+        sent.push(request.className);
+        throw new Error(`unexpected ${request.className}`);
+      },
+    });
+  }
+  const base = forwardFixture();
+
+  await assert.rejects(
+    () => makeForwarder(client()).forward({
+      ...base, destination: { peerKey: 'channel:555', chatType: 'channel', active: true },
+    }),
+    (error) => error.code === 'FORWARD_DESTINATION_NOT_FOUND' && error.status === 409,
+  );
+  await assert.rejects(
+    () => makeForwarder(client()).forward({
+      ...base, destination: { peerKey: 'channel:31337', chatType: 'supergroup', active: true },
+    }),
+    (error) => error.code === 'FORWARD_DESTINATION_NOT_SENDABLE',
+  );
+  await assert.rejects(
+    () => makeForwarder(client()).forward({
+      ...base, destination: { peerKey: 'channel:2223334445', chatType: 'supergroup', active: true },
+    }),
+    (error) => error.code === 'FORWARD_DESTINATION_IS_SOURCE',
+  );
+  await assert.rejects(
+    () => makeForwarder(client()).forward({ ...base, expectedOwnerUserId: '424242' }),
+    (error) => error.code === 'FORWARD_BLOCKED_OWNER_SESSION',
+  );
+  await assert.rejects(
+    () => makeForwarder(client()).forward({
+      ...base, submission: { ...base.submission, state: 'pending_review' },
+    }),
+    (error) => error.code === 'SUBMISSION_NOT_APPROVED',
+  );
+  await assert.rejects(
+    () => makeForwarder(client(), null).forward(base),
+    (error) => error.code === 'PUBLISH_BLOCKED_OWNER_SESSION',
+  );
+  // A source the account cannot see is a definite, retryable failure, never a forward.
+  const noSource = createFakeClient({
+    async getDialogs() { return dialogs.filter((dialog) => dialog.title !== 'Kir'); },
+    async getInputEntity() { throw new Error('Could not find the input entity'); },
+    async invoke(request) { sent.push(request.className); throw new Error('unexpected'); },
+  });
+  await assert.rejects(
+    () => makeForwarder(noSource).forward(base),
+    (error) => error.code === 'FORWARD_PREFLIGHT_FAILED' && error.status === 503,
+  );
+  assert.deepEqual(sent, [], 'nothing may be forwarded when a precondition fails');
+});
+
+test('owner forward tells a definite Telegram refusal from an ambiguous result', async () => {
+  const dialogs = dialogFixtures();
+  function forwarderThatFails(errorMessage) {
+    return makeForwarder(createFakeClient({
+      async getDialogs() { return dialogs; },
+      async invoke(request) {
+        if (request.className === 'messages.ForwardMessages') throw rpcError(errorMessage);
+        throw new Error(`unexpected ${request.className}`);
+      },
+    }));
+  }
+  const base = forwardFixture();
+
+  await assert.rejects(
+    () => forwarderThatFails('CHAT_WRITE_FORBIDDEN').forward(base),
+    (error) => error.code === 'FORWARD_REJECTED' && error.status === 409,
+  );
+  await assert.rejects(
+    () => forwarderThatFails('FORWARD_MESSAGES_FORBIDDEN').forward(base),
+    (error) => error.code === 'FORWARD_REJECTED',
+  );
+  await assert.rejects(
+    () => forwarderThatFails('FLOOD_WAIT_17').forward(base),
+    (error) => error.code === 'FLOOD_WAIT_17' && error.status === 429,
+  );
+  await assert.rejects(
+    () => forwarderThatFails('MSG_ID_INVALID').forward(base),
+    (error) => error.code === 'FORWARD_UNCERTAIN' && error.status === 409,
+  );
+  await assert.rejects(
+    () => forwarderThatFails('network is down').forward(base),
+    (error) => error.code === 'FORWARD_UNCERTAIN',
+  );
+
+  // A forward Telegram accepted but answered without a message id is ambiguous too.
+  const silent = makeForwarder(createFakeClient({
+    async getDialogs() { return dialogs; },
+    async invoke(request) {
+      if (request.className === 'messages.ForwardMessages') return { className: 'Updates', updates: [] };
+      throw new Error(`unexpected ${request.className}`);
+    },
+  }));
+  await assert.rejects(
+    () => silent.forward(base),
+    (error) => error.code === 'FORWARD_UNCERTAIN',
+  );
+});
